@@ -133,7 +133,7 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
         NSRange a = [txt rangeOfString:@"{"];
         NSRange b = [txt rangeOfString:@"}" options:NSBackwardsSearch];
         if (a.location != NSNotFound && b.location > a.location) {
-            NSData *j = [txt substringWithRange:NSMakeRange(a.location, b.location - a.location + 1)]
+            NSData *j = [[txt substringWithRange:NSMakeRange(a.location, b.location - a.location + 1)]
                 dataUsingEncoding:NSUTF8StringEncoding];
             id obj = [NSJSONSerialization JSONObjectWithData:j options:0 error:nil];
             if ([obj isKindOfClass:[NSDictionary class]]) {
