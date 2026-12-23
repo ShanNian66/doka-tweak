@@ -89,7 +89,8 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
     NSString *base = cfg(KBase), *key = cfg(KKey), *model = cfg(KModel);
 
     if (!base.length || !model.length || !img.length) {
-        return send(req, @{@"decision": @"no_person", @"plans": @[]}, cb);
+        send(req, @{@"decision": @"no_person", @"plans": @[]}, cb);
+        return;
     }
 
     NSString *times = f[@"compose_times"] ?: @"3";
@@ -124,7 +125,10 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
     r.HTTPBody = jsonData(payload);
 
     NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
-        if (!d || e) return send(req, @{@"decision": @"no_person", @"plans": @[]}, cb);
+        if (!d || e) {
+            send(req, @{@"decision": @"no_person", @"plans": @[]}, cb);
+            return;
+        }
         NSString *txt = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
         NSRange a = [txt rangeOfString:@"{"], b = [txt rangeOfString:@"}" options:NSBackwardsSearch];
         if (a.location != NSNotFound && b.location > a.location) {
@@ -139,7 +143,8 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
                     id o2 = cd ? [NSJSONSerialization JSONObjectWithData:cd options:0 error:nil] : nil;
                     if ([o2 isKindOfClass:[NSDictionary class]]) out = o2;
                 }
-                return send(req, out, cb);
+                send(req, out, cb);
+                return;
             }
         }
         send(req, @{@"decision": @"no_person", @"plans": @[]}, cb);
@@ -350,7 +355,9 @@ static id stubFor(NSString *path) {
     self.key.text = cfg(KKey);
     self.model = [self field:@"模型名" secure:NO];
     self.model.text = cfg(KModel);
-    self.model.rightView = [self button:@"选" action:@selector(pickModel)];
+    UIButton *pick = [self button:@"选" action:@selector(pickModel)];
+    [pick.widthAnchor constraintEqualToConstant:44].active = YES;
+    self.model.rightView = pick;
     self.model.rightViewMode = UITextFieldViewModeAlways;
 
     self.prompt = [[UITextView alloc] init];
