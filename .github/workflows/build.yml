@@ -5,22 +5,48 @@ on:
     branches: [main]
 jobs:
   build:
-    runs-on: macos-15
-    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Build dylib
+
+      - name: Install clang
         run: |
-          chmod +x build.sh
-          ./build.sh out 2>&1 | tee build.log
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm
+
+      - name: Fetch iOS SDK
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
+          ls /tmp/sdks | head -20
+          du -sh /tmp/sdks
+
+      - name: Build dylib (cross-compile)
+        run: |
+          set -e
+          SDK=$(ls -d /tmp/sdks/iPhoneOS*.sdk | sort -V | tail -1)
+          echo "SDK=$SDK"
+          clang -target arm64-apple-ios15.0 \
+            -dynamiclib -fobjc-arc -O2 \
+            -isysroot "$SDK" \
+            -F"$SDK/System/Library/Frameworks" \
+            -framework Foundation -framework UIKit \
+            -install_name @executable_path/Frameworks/dokaTweak.dylib \
+            Tweak.m -o dokaTweak.dylib 2>&1 | tee build.log
+          ls -lh dokaTweak.dylib
+          file dokaTweak.dylib || true
+
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: dokaTweak
+          path: dokaTweak.dylib
+
       - name: Dump errors on failure
         if: failure()
         run: |
           echo "### 编译输出" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
-          grep -E "error:|warning:" build.log | head -40 >> $GITHUB_STEP_SUMMARY || tail -40 build.log >> $GITHUB_STEP_SUMMARY
+          (grep -E "error:" build.log | head -40 || tail -40 build.log) >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dokaTweak
-          path: out/dokaTweak.dylib
