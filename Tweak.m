@@ -124,13 +124,14 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
     r.timeoutInterval = 60;
     r.HTTPBody = jsonData(payload);
 
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
+    void (^done)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *resp, NSError *e) {
         if (!d || e) {
             send(req, @{@"decision": @"no_person", @"plans": @[]}, cb);
             return;
         }
         NSString *txt = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
-        NSRange a = [txt rangeOfString:@"{"], b = [txt rangeOfString:@"}" options:NSBackwardsSearch];
+        NSRange a = [txt rangeOfString:@"{"];
+        NSRange b = [txt rangeOfString:@"}" options:NSBackwardsSearch];
         if (a.location != NSNotFound && b.location > a.location) {
             NSData *j = [txt substringWithRange:NSMakeRange(a.location, b.location - a.location + 1)]
                 dataUsingEncoding:NSUTF8StringEncoding];
@@ -148,8 +149,8 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
             }
         }
         send(req, @{@"decision": @"no_person", @"plans": @[]}, cb);
-    }];
-    [task resume];
+    };
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:done] resume];
 }
 
 // ================= 桩接口 =================
@@ -262,7 +263,7 @@ static id stubFor(NSString *path) {
         [NSURL URLWithString:[base stringByAppendingString:@"/models"]]];
     [r setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
     r.timeoutInterval = 20;
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
+    void (^done)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *resp, NSError *e) {
         NSMutableArray *ids = [NSMutableArray array];
         if (d) {
             id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
@@ -285,7 +286,8 @@ static id stubFor(NSString *path) {
                 [self presentViewController:a animated:YES completion:nil];
             }
         });
-    }].resume;
+    };
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:done] resume];
 }
 
 - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return self.models.count; }
@@ -438,7 +440,7 @@ static id stubFor(NSString *path) {
     [r setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
     r.HTTPBody = jsonData(payload);
     NSDate *t0 = [NSDate date];
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
+    void (^done)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *resp, NSError *e) {
         dispatch_async(dispatch_get_main_queue(), ^{
             NSTimeInterval ms = [[NSDate date] timeIntervalSinceDate:t0] * 1000;
             if (e) {
@@ -451,13 +453,19 @@ static id stubFor(NSString *path) {
                 self.status.textColor = [UIColor systemGreenColor];
             }
         });
-    }].resume;
+    };
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:done] resume];
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)f { [f resignFirstResponder]; return YES; }
 @end
 
 // ================= 入口 =================
+@interface DokaProxy : NSObject
++ (instancetype)shared;
+- (void)openSettings;
+@end
+
 static void installEntry(void) {
     UIWindow *win = nil;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
@@ -474,11 +482,6 @@ static void installEntry(void) {
     [b addTarget:[DokaProxy shared] action:@selector(openSettings) forControlEvents:UIControlEventTouchUpInside];
     [win addSubview:b];
 }
-
-@interface DokaProxy : NSObject
-+ (instancetype)shared;
-- (void)openSettings;
-@end
 
 @implementation DokaProxy
 + (instancetype)shared { static DokaProxy *p; static dispatch_once_t o; dispatch_once(&o, ^{ p = [DokaProxy new]; }); return p; }
