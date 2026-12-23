@@ -1,0 +1,19 @@
+name: Build Tweak
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dylib
+        run: |
+          chmod +x build.sh
+          ./build.sh out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dokaTweak
+          path: out/dokaTweak.dylib
