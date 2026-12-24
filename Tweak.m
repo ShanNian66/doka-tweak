@@ -1573,6 +1573,7 @@ static void dk_pollUI(int ticks) {
         [self button:@"保存" action:@selector(save)],
         [self label:@"拦截增强：拦截 App 自己的构图请求并转发给你的模型。"
                    "关闭时 App 行为同原版（构图会报域名错误）。"], netRow,
+        [self button:@"导出 App 内部状态" action:@selector(dumpState)],
         [self button:@"隐藏 / 显示 悬浮球" action:@selector(togglePill)],
         [self button:@"查看拦截日志" action:@selector(showLog)],
         self.status]];
@@ -1706,6 +1707,31 @@ static void dk_pollUI(int ticks) {
     self.status.text = s.on ? @"已开启本地引擎，彻底划掉 App 再打开"
                             : @"已关闭，彻底划掉 App 再打开";
     self.status.textColor = [UIColor systemOrangeColor];
+}
+
+- (void)dumpState {
+    @try {
+        NSDictionary *d = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
+        NSArray *keys = [[d allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        dk_log(@"==== UserDefaults 共 %lu 键 ====", (unsigned long)keys.count);
+        NSArray *want = @[@"compose", @"bob", @"ai_", @"romy", @"guide", @"guidePlan", @"photographer"];
+        NSInteger hit = 0;
+        for (NSString *k in keys) {
+            BOOL match = NO;
+            for (NSString *w in want) if ([k rangeOfString:w].location != NSNotFound) { match = YES; break; }
+            if (!match) continue;
+            id v = d[k];
+            NSString *sv = [v isKindOfClass:[NSString class]] ? v : [v description];
+            if (sv.length > 400) sv = [sv substringToIndex:400];
+            dk_log(@"  [UD] %@ = %@", k, sv);
+            hit++;
+        }
+        dk_log(@"==== 匹配 %ld 个键 ====", (long)hit);
+        self.status.text = [NSString stringWithFormat:@"已导出 %ld 个键到日志", (long)hit];
+        self.status.textColor = [UIColor systemGreenColor];
+    } @catch (NSException *ex) {
+        dk_log(@"dumpState 异常 %@", ex.reason);
+    }
 }
 
 - (void)togglePill {
