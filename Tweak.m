@@ -424,9 +424,12 @@ static NSString *const kDefaultPrompt =
 "- 背景杂乱时用更近的 shotSize 裁掉杂物。\n"
 "- targetZoom 与 shotSize 匹配（主摄 1x 基准）：closeUp≈2.5-3x、nineTenths≈2x、"
 "sevenTenths≈1.7x、halfBody≈1.3x、fullBody≈1x。\n"
-"- 没有人 / 主体太小（身高不足画面 15%）/ 严重虚化：decision=no_person，plans=[]。\n"
-"- 多人无法确定主体：decision=need_subject_selection，plans=[]。\n"
-"- 其余 decision=ok，plans 给 1-3 个，displayRank 从 1 递增。\n"
+"- 只要画面里能看到人（上半身、背影、侧脸、被遮挡、只露一部分都算），"
+"就必须 decision=ok，并给出至少 1 个方案。\n"
+"- 主体偏小或略模糊时也要给方案，在 reason 里提示「建议靠近」或「放大倍率」即可。\n"
+"- 只有画面里完全没有人物时才 decision=no_person，plans=[]。\n"
+"- 多人且无法判断主体：decision=need_subject_selection，plans=[]。\n"
+"- decision=ok 时 plans 给 1-3 个，displayRank 从 1 递增。\n"
 "\n"
 "【reason】中文，不超过 40 字。\n"
 "\n"
@@ -515,6 +518,21 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
         return;
     }
     setRefImage(img);
+    // 存一份原图，方便在「文件」App 里核对客户端到底发了什么
+    @try {
+        NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+        if (docs.length) {
+            NSString *sp = [docs stringByAppendingPathComponent:@"doka_last_shot.jpg"];
+            [img writeToFile:sp atomically:YES];
+        }
+        const uint8_t *h = img.bytes;
+        UIImage *ui = [UIImage imageWithData:img];
+        dk_log(@"compose: 图 %luB 头=%02x%02x%02x 解码=%@ 尺寸=%.0fx%.0f",
+               (unsigned long)img.length,
+               img.length > 2 ? h[0] : 0, img.length > 2 ? h[1] : 0, img.length > 2 ? h[2] : 0,
+               ui ? @"成功" : @"失败", ui.size.width, ui.size.height);
+    } @catch (NSException *ex) { dk_log(@"存图异常 %@", ex.reason); }
+
     envelope[@"referenceURL"] = [@"https://www.dokacdn.com" stringByAppendingString:kRefPath];
     envelope[@"mirroredReferenceURL"] = [@"https://www.dokacdn.com" stringByAppendingString:kRefPath];
 
@@ -569,16 +587,24 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
                 }
                 json = s;
             }
+            dk_log(@"compose: 模型原始返回(%lu字) >>> %@",
+                   (unsigned long)content.length,
+                   content.length > 500 ? [content substringToIndex:500] : content);
+
             NSRange a = [json rangeOfString:@"{"];
             NSRange b = [json rangeOfString:@"}" options:NSBackwardsSearch];
             if (a.location == NSNotFound || b.location <= a.location) {
-                dk_log(@"compose: 模型没吐 JSON");
+                dk_log(@"compose: ✗ 模型没吐 JSON，回退 no_person");
                 send(req, envelope, cb); return;
             }
             NSData *jd = [[json substringWithRange:NSMakeRange(a.location, b.location - a.location + 1)]
                           dataUsingEncoding:NSUTF8StringEncoding];
-            id obj = [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil];
-            if (![obj isKindOfClass:[NSDictionary class]]) { send(req, envelope, cb); return; }
+            NSError *jerr = nil;
+            id obj = [NSJSONSerialization JSONObjectWithData:jd options:0 error:&jerr];
+            if (![obj isKindOfClass:[NSDictionary class]]) {
+                dk_log(@"compose: ✗ JSON 解析失败 %@", jerr.localizedDescription);
+                send(req, envelope, cb); return;
+            }
             NSDictionary *o = obj;
             if (!o[@"plans"] && [o[@"result"] isKindOfClass:[NSDictionary class]]) o = o[@"result"];
 
@@ -594,7 +620,9 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
 
             envelope[@"decision"] = decision;
             envelope[@"plans"] = out;
-            dk_log(@"compose: ok decision=%@ plans=%lu", decision, (unsigned long)out.count);
+            dk_log(@"compose: ✓ decision=%@ plans=%lu（模型自报 decision=%@，plans=%lu）",
+                   decision, (unsigned long)out.count,
+                   o[@"decision"] ?: @"无", (unsigned long)plans.count);
             send(req, envelope, cb);
         } @catch (NSException *ex) {
             dk_log(@"compose: 异常 %@", ex.reason);
