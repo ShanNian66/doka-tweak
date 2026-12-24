@@ -80,8 +80,53 @@ static NSString *const KModel   = @"dk_model";
 static NSString *const KPrompt = @"dk_prompt";
 static NSString *const KNetHook = @"dk_net_hook";   // 拦截增强开关，默认 NO
 
+// ===== 出厂默认配置（自用）=====
+static NSString *const kDefBase  = @"https://token.sensenova.cn/v1";
+static NSString *const kDefKey   = @"";   // 密钥不进仓库，打包时由 doka.conf 注入
+static NSString *const kDefModel = @"sensenova-6.9-flash";
+
+// 打包时注入到 App 包内的 doka.conf（每行 key=value），不入源码
+static NSMutableDictionary *gConf = nil;
+static void dk_loadBundleConf(void) {
+    @try {
+        NSString *p = [[NSBundle mainBundle] pathForResource:@"doka" ofType:@"conf"];
+        if (!p.length) { dk_log(@"未找到 doka.conf，使用内置默认"); return; }
+        NSString *txt = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+        if (!txt.length) return;
+        gConf = [NSMutableDictionary dictionary];
+        for (NSString *line in [txt componentsSeparatedByString:@"\n"]) {
+            NSRange eq = [line rangeOfString:@"="];
+            if (eq.location == NSNotFound) continue;
+            NSString *k = [[line substringToIndex:eq.location]
+                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            NSString *v = [[line substringFromIndex:eq.location + 1]
+                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (k.length) gConf[k] = v;
+        }
+        dk_log(@"已加载 doka.conf（%lu 项）", (unsigned long)gConf.count);
+    } @catch (__unused NSException *e) { }
+}
+
+static NSString *dk_defaultFor(NSString *k) {
+    if (gConf) {
+        NSString *alias = nil;
+        if ([k isEqualToString:KBase])  alias = @"base";
+        else if ([k isEqualToString:KKey])   alias = @"key";
+        else if ([k isEqualToString:KModel]) alias = @"model";
+        if (alias && [gConf[alias] isKindOfClass:[NSString class]] && [gConf[alias] length])
+            return gConf[alias];
+    }
+    if ([k isEqualToString:KBase])  return kDefBase;
+    if ([k isEqualToString:KKey])   return kDefKey;
+    if ([k isEqualToString:KModel]) return kDefModel;
+    return @"";
+}
+
+// 存了就用存的；清空则回落到出厂默认
 static NSString *cfg(NSString *k) {
-    return [[NSUserDefaults standardUserDefaults] stringForKey:k] ?: @"";
+    NSString *v = [[NSUserDefaults standardUserDefaults] stringForKey:k];
+    if (v.length) return v;
+    return dk_defaultFor(k);
 }
 static void setCfg(NSString *k, NSString *v) {
     [[NSUserDefaults standardUserDefaults] setObject:(v ?: @"") forKey:k];
@@ -1337,7 +1382,7 @@ static void dk_pollUI(int ticks) {
     netRow.translatesAutoresizingMaskIntoConstraints = NO;
 
     UIStackView *st = [[UIStackView alloc] initWithArrangedSubviews:@[
-        [self label:@"接口地址（OpenAI 兼容，含 /v1）"], self.base,
+        [self label:@"接口地址（OpenAI 兼容，含 /v1；清空即用默认）"], self.base,
         [self label:@"API Key"], self.key,
         [self label:@"模型（点右侧「选」拉取列表）"], self.model,
         [self label:@"强制本地构图引擎（不用模型、不走安全层，改完需彻底重启）"],
@@ -1345,6 +1390,7 @@ static void dk_pollUI(int ticks) {
         [self label:@"安全模式（ai_security_mode，默认 off）"], self.secmode,
         [self label:@"系统提示词（按 Bob 契约输出 JSON）"], self.prompt,
         [self button:@"恢复默认提示词" action:@selector(resetPrompt)],
+        [self button:@"恢复出厂配置（地址 / Key / 模型）" action:@selector(resetConfig)],
         [self button:@"测试连接" action:@selector(test)],
         [self button:@"保存" action:@selector(save)],
         [self label:@"拦截增强：拦截 App 自己的构图请求并转发给你的模型。"
@@ -1443,6 +1489,20 @@ static void dk_pollUI(int ticks) {
         });
     };
     [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:done] resume];
+}
+
+- (void)resetConfig {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u removeObjectForKey:KBase];
+    [u removeObjectForKey:KKey];
+    [u removeObjectForKey:KModel];
+    [u synchronize];
+    self.base.text = dk_defaultFor(KBase);
+    self.key.text = dk_defaultFor(KKey);
+    self.model.text = dk_defaultFor(KModel);
+    dk_log(@"已恢复出厂配置");
+    self.status.text = [NSString stringWithFormat:@"已恢复默认：%@", kDefModel];
+    self.status.textColor = [UIColor systemGreenColor];
 }
 
 - (void)resetPrompt {
@@ -1597,6 +1657,7 @@ static void doka_init(void) {
         gLogFd = open([dk_logPath() UTF8String], O_WRONLY | O_CREAT | O_APPEND, 0644);
         dk_installCrashHandlers();
         NSSetUncaughtExceptionHandler(dk_uncaught);
+        dk_loadBundleConf();
         const char *boot = "\n==== doka-tweak v4 boot ====\n";
         dk_write_raw(boot, strlen(boot));
     } @catch (__unused NSException *e) { }
