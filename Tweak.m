@@ -472,6 +472,8 @@ static void dk_migratePrompt(void) {
 // ================= 参考图 =================
 static NSData *gRefImage = nil;
 static NSInteger gShotW = 0, gShotH = 0;
+static NSTimeInterval gLastCall = 0;
+static NSDictionary *gLastResp = nil;
 static NSString *const kRefPath = @"/__doka_ref.jpg";
 static void setRefImage(NSData *d) {
     @synchronized ([NSData class]) { gRefImage = d; }
@@ -584,6 +586,16 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
     envelope[@"referenceURL"] = [@"https://www.dokacdn.com" stringByAppendingString:kRefPath];
     envelope[@"mirroredReferenceURL"] = [@"https://www.dokacdn.com" stringByAppendingString:kRefPath];
 
+    // 节流：App 会连续几秒发一帧，全部打 API 会被限流
+    NSTimeInterval nowTs = [[NSDate date] timeIntervalSince1970];
+    if (gLastResp && (nowTs - gLastCall) < 2.5) {
+        dk_log(@"compose: 节流复用（距上次 %.1fs）", nowTs - gLastCall);
+        NSMutableDictionary *m = [gLastResp mutableCopy];
+        m[@"requestID"] = requestID;
+        send(req, m, cb);
+        return;
+    }
+
     NSString *times = f[@"compose_times"] ?: @"3";
     NSString *shot  = f[@"shot_type"] ?: @"auto";
     NSString *dist  = f[@"measured_subject_distance_m"] ?: @"";
@@ -622,6 +634,11 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
                 send(req, envelope, cb); return;
             }
             NSString *txt = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
+            NSInteger st = [resp isKindOfClass:[NSHTTPURLResponse class]]
+                         ? ((NSHTTPURLResponse *)resp).statusCode : -1;
+            dk_log(@"compose: 上游 HTTP %ld 长度%lu >>> %@", (long)st,
+                   (unsigned long)d.length,
+                   txt.length > 400 ? [txt substringToIndex:400] : txt);
             id outer = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
             NSString *content = nil;
             if ([outer isKindOfClass:[NSDictionary class]] && outer[@"choices"])
@@ -701,6 +718,8 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
             NSString *dstr = [[NSString alloc] initWithData:dbg encoding:NSUTF8StringEncoding];
             if (dstr.length > 900) dstr = [dstr substringToIndex:900];
             dk_log(@"compose: 响应体 >>> %@", dstr);
+            gLastCall = [[NSDate date] timeIntervalSince1970];
+            gLastResp = [envelope copy];
             dk_log(@"compose: ✓ decision=%@ plans=%lu（模型自报 decision=%@，plans=%lu）",
                    decision, (unsigned long)out.count,
                    o[@"decision"] ?: @"无", (unsigned long)plans.count);
