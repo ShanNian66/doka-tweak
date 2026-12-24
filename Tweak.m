@@ -1115,6 +1115,85 @@ static void dk_pollUI(int ticks) {
 @end
 
 // ================= 设置页 =================
+// ================= 日志查看器（文字可选可复制） =================
+@interface DokaLogVC : UIViewController
+@property (nonatomic, strong) UITextView *tv;
+@end
+
+@implementation DokaLogVC
+
+- (NSString *)logText {
+    NSString *t = [NSString stringWithContentsOfFile:dk_logPath()
+                                            encoding:NSUTF8StringEncoding error:nil];
+    return t.length ? t : @"（还没有日志）";
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"拦截日志";
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+
+    self.tv = [[UITextView alloc] init];
+    self.tv.editable = NO;
+    self.tv.selectable = YES;
+    self.tv.alwaysBounceVertical = YES;
+    self.tv.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+    self.tv.textContainerInset = UIEdgeInsetsMake(12, 12, 12, 12);
+    self.tv.translatesAutoresizingMaskIntoConstraints = NO;
+    self.tv.text = [self logText];
+    [self.view addSubview:self.tv];
+
+    UILayoutGuide *g = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.tv.leadingAnchor constraintEqualToAnchor:g.leadingAnchor],
+        [self.tv.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
+        [self.tv.topAnchor constraintEqualToAnchor:g.topAnchor],
+        [self.tv.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
+    ]];
+
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"复制全部" style:UIBarButtonItemStyleDone
+               target:self action:@selector(copyAll)];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:@"分享" style:UIBarButtonItemStylePlain
+               target:self action:@selector(share)];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    NSString *t = [self logText];
+    if (![t isEqualToString:self.tv.text]) self.tv.text = t;
+    // 自动滚到末尾
+    if (self.tv.text.length > 0) {
+        NSRange end = NSMakeRange(self.tv.text.length - 1, 1);
+        [self.tv scrollRangeToVisible:end];
+    }
+}
+
+- (void)copyAll {
+    UIPasteboard.generalPasteboard.string = self.tv.text ?: @"";
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"已复制"
+        message:[NSString stringWithFormat:@"%lu 字符已复制到剪贴板",
+                 (unsigned long)self.tv.text.length]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)share {
+    NSString *path = dk_logPath();
+    NSURL *url = [NSURL fileURLWithPath:path];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        UIPasteboard.generalPasteboard.string = self.tv.text ?: @"";
+        return;
+    }
+    UIActivityViewController *av = [[UIActivityViewController alloc]
+        initWithActivityItems:@[url] applicationActivities:nil];
+    av.popoverPresentationController.barButtonItem = self.navigationItem.leftBarButtonItem;
+    [self presentViewController:av animated:YES completion:nil];
+}
+@end
+
 @interface DokaSettingsVC : UIViewController <UITextFieldDelegate>
 @property (nonatomic, strong) UITextField *base, *key, *model, *secmode;
 @property (nonatomic, strong) UISwitch *localSwitch;
@@ -1305,14 +1384,10 @@ static void dk_pollUI(int ticks) {
 }
 
 - (void)showLog {
-    NSString *s = [NSString stringWithContentsOfFile:dk_logPath()
-                                            encoding:NSUTF8StringEncoding error:nil];
-    if (!s.length) s = @"（还没有日志）";
-    if (s.length > 2400) s = [s substringFromIndex:s.length - 2400];
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"拦截日志（末尾）"
-        message:s preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:a animated:YES completion:nil];
+    DokaLogVC *vc = [[DokaLogVC alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)pickModel {
