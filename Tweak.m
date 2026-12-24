@@ -1,14 +1,14 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <string.h>
+#import <stdlib.h>
 
 // ================= 配置 =================
-@class DokaProxy;
-
-static NSString *const KBase  = @"dk_base";
-static NSString *const KKey   = @"dk_key";
-static NSString *const KModel = @"dk_model";
-static NSString *const KPrompt= @"dk_prompt";
+static NSString *const KBase   = @"dk_base";
+static NSString *const KKey    = @"dk_key";
+static NSString *const KModel  = @"dk_model";
+static NSString *const KPrompt = @"dk_prompt";
 
 static NSString *cfg(NSString *k) {
     return [[NSUserDefaults standardUserDefaults] stringForKey:k] ?: @"";
@@ -16,12 +16,34 @@ static NSString *cfg(NSString *k) {
 static void setCfg(NSString *k, NSString *v) {
     [[NSUserDefaults standardUserDefaults] setObject:(v ?: @"") forKey:k];
 }
+
+// ================= 日志 =================
+static NSString *dk_logPath(void) {
+    return [NSTemporaryDirectory() stringByAppendingPathComponent:@"doka-tweak.log"];
+}
+static void dk_log(NSString *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSString *line = [NSString stringWithFormat:@"%@\n", s];
+    NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:dk_logPath()];
+    if (!h) {
+        [line writeToFile:dk_logPath() atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    } else {
+        [h seekToEndOfFile];
+        [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [h closeFile];
+    }
+    NSLog(@"[doka-tweak] %@", s);
+}
+
 static BOOL isMine(NSURLRequest *r) {
     NSString *h = r.URL.host ?: @"";
     return [h containsString:@"dokacdn"] || [h containsString:@"yindoka"];
 }
 
 static NSData *jsonData(id o) {
+    if (!o || ![NSJSONSerialization isValidJSONObject:o]) return nil;
     return [NSJSONSerialization dataWithJSONObject:o options:0 error:nil];
 }
 static void send(NSURLRequest *req, id obj, void (^cb)(NSData *, NSURLResponse *, NSError *)) {
@@ -35,42 +57,197 @@ static void send(NSURLRequest *req, id obj, void (^cb)(NSData *, NSURLResponse *
 
 // ================= 多部分解析 =================
 static NSDictionary *parseMultipart(NSData *body, NSString *ctype) {
+    if (!body || !ctype.length) return nil;
     NSRange br = [ctype rangeOfString:@"boundary="];
-    if (br.location == NSNotFound || !body) return nil;
+    if (br.location == NSNotFound) return nil;
     NSString *boundary = [ctype substringFromIndex:br.location + br.length];
-    boundary = [boundary stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"\" "]];
+    boundary = [boundary stringByTrimmingCharactersInSet:
+                [NSCharacterSet characterSetWithCharactersInString:@"\" "]];
+    if (!boundary.length) return nil;
+
     NSMutableDictionary *fields = [NSMutableDictionary dictionary];
     NSMutableData *img = [NSMutableData data];
 
-    NSString *sep = [NSString stringWithFormat:@"--%@", boundary];
-    NSString *raw = [[NSString alloc] initWithData:body encoding:NSISOLatin1StringEncoding];
-    if (!raw) return nil;
-    NSArray *parts = [raw componentsSeparatedByString:sep];
-    for (NSString *p in parts) {
-        NSRange hEnd = [p rangeOfString:@"\r\n\r\n"];
-        if (hEnd.location == NSNotFound) continue;
-        NSString *head = [p substringToIndex:hEnd.location];
-        NSRange nameR = [head rangeOfString:@"name=\""];
-        if (nameR.location == NSNotFound) continue;
-        NSString *rest = [head substringFromIndex:nameR.location + 6];
-        NSRange q = [rest rangeOfString:@"\""];
-        if (q.location == NSNotFound) continue;
-        NSString *name = [rest substringToIndex:q.location];
+    NSData *sepData = [[NSString stringWithFormat:@"--%@", boundary] dataUsingEncoding:NSUTF8StringEncoding];
+    NSRange sepRange = [body rangeOfData:sepData options:0 range:NSMakeRange(0, body.length)];
+    if (sepRange.location == NSNotFound) return nil;
 
-        NSUInteger start = hEnd.location + 4;
-        if (start >= p.length) continue;
-        NSString *val = [p substringFromIndex:start];
-        if ([val hasSuffix:@"\r\n"]) val = [val substringToIndex:val.length - 2];
-        if ([head containsString:@"filename="]) {
-            NSData *d = [val dataUsingEncoding:NSISOLatin1StringEncoding];
-            if (d) [img appendData:d];
-        } else {
-            fields[name] = val;
+    NSUInteger pos = sepRange.location;
+    while (pos < body.length) {
+        NSRange headEnd = [body rangeOfData:[@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding]
+                                    options:0 range:NSMakeRange(pos, body.length - pos)];
+        if (headEnd.location == NSNotFound) break;
+        NSData *headData = [body subdataWithRange:NSMakeRange(pos, headEnd.location - pos)];
+        NSString *head = [[NSString alloc] initWithData:headData encoding:NSUTF8StringEncoding]
+                       ?: [[NSString alloc] initWithData:headData encoding:NSISOLatin1StringEncoding];
+        NSUInteger dataStart = headEnd.location + 4;
+        NSRange nextSep = [body rangeOfData:sepData options:0
+                                      range:NSMakeRange(dataStart, body.length - dataStart)];
+        NSUInteger dataEnd = (nextSep.location == NSNotFound) ? body.length : nextSep.location;
+        NSData *valData = [body subdataWithRange:NSMakeRange(dataStart, dataEnd - dataStart)];
+        // 去掉尾部 \r\n
+        if (valData.length >= 2) {
+            const uint8_t *b = valData.bytes;
+            if (b[valData.length-2] == '\r' && b[valData.length-1] == '\n')
+                valData = [valData subdataWithRange:NSMakeRange(0, valData.length - 2)];
         }
+
+        NSRange nameR = [head rangeOfString:@"name=\""];
+        if (nameR.location != NSNotFound) {
+            NSString *rest = [head substringFromIndex:nameR.location + 6];
+            NSRange q = [rest rangeOfString:@"\""];
+            NSString *name = (q.location != NSNotFound) ? [rest substringToIndex:q.location] : nil;
+            if (name.length) {
+                if ([head containsString:@"filename="]) {
+                    [img appendData:valData];
+                } else {
+                    NSString *v = [[NSString alloc] initWithData:valData encoding:NSUTF8StringEncoding]
+                               ?: [[NSString alloc] initWithData:valData encoding:NSISOLatin1StringEncoding];
+                    if (v) fields[name] = v;
+                }
+            }
+        }
+        if (nextSep.location == NSNotFound) break;
+        pos = nextSep.location + sepData.length;
     }
     if (img.length) fields[@"__image"] = img;
     return fields;
 }
+
+// ================= 契约常量（反推自二进制 CodingKeys） =================
+static NSArray *kShotSizes(void) {
+    return @[@"closeUp", @"nineTenths", @"sevenTenths", @"halfBody", @"fullBody"];
+}
+static NSArray *kPlacements(void) { return @[@"left", @"center", @"right"]; }
+static NSArray *kPoses(void)      { return @[@"standing", @"seated", @"squatting", @"unknown"]; }
+static NSArray *kAnchors(void)    { return @[@"eyes", @"chest", @"waist", @"knee", @"none"]; }
+
+static double distanceForShot(NSString *s) {
+    if ([s isEqualToString:@"closeUp"])     return 1.0;
+    if ([s isEqualToString:@"nineTenths"])  return 1.6;
+    if ([s isEqualToString:@"sevenTenths"]) return 1.8;
+    if ([s isEqualToString:@"halfBody"])    return 2.2;
+    if ([s isEqualToString:@"fullBody"])    return 3.2;
+    return 2.2;
+}
+
+static NSString *pickEnum(id v, NSArray *allowed, NSString *def) {
+    if ([v isKindOfClass:[NSString class]]) {
+        for (NSString *a in allowed) if ([a caseInsensitiveCompare:v] == NSOrderedSame) return a;
+    }
+    return def;
+}
+
+static NSDictionary *normRect(id r) {
+    double x = 0.1, y = 0.05, w = 0.8, h = 0.9;
+    if ([r isKindOfClass:[NSDictionary class]]) {
+        x = [r[@"x"] doubleValue]; y = [r[@"y"] doubleValue];
+        w = [r[@"width"] doubleValue]; h = [r[@"height"] doubleValue];
+    }
+    x = MAX(0.0, MIN(1.0, x)); y = MAX(0.0, MIN(1.0, y));
+    w = MAX(0.05, MIN(1.0 - x, w)); h = MAX(0.05, MIN(1.0 - y, h));
+    return @{@"x": @(x), @"y": @(y), @"width": @(w), @"height": @(h)};
+}
+
+// 把模型返回的任意计划规整成客户端能吃下的结构
+static NSDictionary *normalizePlan(id p, NSInteger idx, NSString *requestID, NSString *distance,
+                                   NSString *zoom) {
+    NSMutableDictionary *o = [NSMutableDictionary dictionary];
+    if (![p isKindOfClass:[NSDictionary class]]) p = @{};
+
+    NSString *planID = [p[@"planID"] isKindOfClass:[NSString class]] ? p[@"planID"]
+                      : [NSString stringWithFormat:@"p%ld", (long)idx + 1];
+    NSString *shot = pickEnum(p[@"shotSize"] ?: p[@"shot_size"], kShotSizes(), @"halfBody");
+    NSString *place = pickEnum(p[@"placement"], kPlacements(), @"center");
+    NSString *pose = pickEnum(p[@"pose"], kPoses(), @"standing");
+    NSString *anchor = pickEnum(p[@"cameraHeightAnchor"] ?: p[@"camera_height_anchor"], kAnchors(), @"eyes");
+
+    double tz = [p[@"targetZoom"] doubleValue];
+    if (tz <= 0) tz = [p[@"target_zoom"] doubleValue];
+    if (tz <= 0) tz = 2.0;
+    tz = MAX(0.5, MIN(10.0, tz));
+
+    NSString *reason = [p[@"reason"] isKindOfClass:[NSString class]] ? p[@"reason"]
+                     : ([p[@"composeReason"] isKindOfClass:[NSString class]] ? p[@"composeReason"] : @"");
+    if (!reason.length) reason = @"主体位置与留白更均衡";
+
+    NSString *zoomAction = pickEnum(p[@"zoom_action"], @[@"in", @"out", @"none"], nil);
+    if (!zoomAction) {
+        double cur = [zoom doubleValue]; if (cur <= 0) cur = 1.0;
+        zoomAction = (tz > cur * 1.05) ? @"in" : ((tz < cur * 0.95) ? @"out" : @"none");
+    }
+
+    double dist = [p[@"target_distance_m"] doubleValue];
+    if (dist <= 0) dist = distanceForShot(shot);
+
+    o[@"planID"] = planID;
+    o[@"displayRank"] = @(idx + 1);
+    o[@"recommendationRank"] = @(idx + 1);
+    o[@"cropRect"] = normRect(p[@"cropRect"] ?: p[@"crop_rect"]);
+    o[@"subjectRect"] = normRect(p[@"subjectRect"] ?: p[@"subject_rect"] ?: p[@"cropRect"]);
+    o[@"shotSize"] = shot;
+    o[@"placement"] = place;
+    o[@"pose"] = pose;
+    o[@"cameraHeightAnchor"] = anchor;
+    o[@"shotClassificationStatus"] = @"classified";
+    o[@"targetZoom"] = @(tz);
+    o[@"target_distance_m"] = @(dist);
+    o[@"zoom_action"] = zoomAction;
+    o[@"reason"] = reason;
+    o[@"composeReason"] = reason;
+    if ([p[@"filterID"] isKindOfClass:[NSString class]]) o[@"filterID"] = p[@"filterID"];
+    if ([p[@"filterName"] isKindOfClass:[NSString class]]) o[@"filterName"] = p[@"filterName"];
+    return o;
+}
+
+// ================= 默认提示词（按 Bob 契约反推编写） =================
+static NSString *const kDefaultPrompt =
+@"你是 Doka 相机「Bob」构图导演的推理内核。用户会给你一张实时取景照片和拍摄参数，"
+"你要输出可直接执行的构图方案。\n"
+"\n"
+"【输出规则】\n"
+"1. 只输出一个 JSON 对象，不要 Markdown 代码块，不要任何解释文字。\n"
+"2. 所有坐标归一化到 0-1，原点在左上角。\n"
+"3. cropRect 是建议的取景框，必须满足 x>=0, y>=0, x+width<=1, y+height<=1。\n"
+"4. subjectRect 是主体包围框，规则同上。\n"
+"5. 数值字段必须是数字，不加引号、不加单位。\n"
+"\n"
+"【枚举取值（只能用这些）】\n"
+"- shotSize: closeUp(头肩特写≈1.0m) / nineTenths(九分身≈1.6m) / sevenTenths(七分身≈1.8m) "
+"/ halfBody(半身≈2.2m) / fullBody(全身≈3.2m)\n"
+"- placement: left / center / right  (主体在画面横向的位置)\n"
+"- pose: standing / seated / squatting / unknown\n"
+"- cameraHeightAnchor: eyes / chest / waist / knee / none  (建议机位高度)\n"
+"- zoom_action: in / out / none  (相对当前倍率该推近、拉远还是不动)\n"
+"- decision: ok / no_person / need_subject_selection\n"
+"\n"
+"【判断依据】\n"
+"- 先看主体的身高比、脸高比、留白和姿态，判断当前是几分身，再给出目标 shotSize。\n"
+"- 三分法优先：把主体眼睛放在画面上三分之一线附近；横向按 placement 决定偏移。\n"
+"- 主体必须完整：cropRect 要包住主体，头顶和脚底各留至少 2% 余量，不要切头切脚。\n"
+"- 背景杂乱时改用更近的 shotSize（半身/特写）把杂物裁掉。\n"
+"- targetZoom 必须和 shotSize 匹配（以主摄 1x 为基准）："
+"closeUp≈2.5-3x、nineTenths≈2x、sevenTenths≈1.7x、halfBody≈1.3x、fullBody≈1x，"
+"可结合当前倍率微调。\n"
+"- 画面没有人、主体太小（身高不足画面 15%）或严重虚化无法判断：decision=no_person，plans 为空数组。\n"
+"- 多人且无法确定主体：decision=need_subject_selection，plans 为空数组。\n"
+"- 其余情况 decision=ok，plans 给 1-3 个方案，按推荐度从高到低排列，displayRank 从 1 递增。\n"
+"\n"
+"【reason 字段】\n"
+"中文，不超过 40 字，说清楚为什么这样构图，例如「主体偏左，右移取景并推近到半身」。\n"
+"\n"
+"【输出结构示例】\n"
+"{\"protocolVersion\":\"bob-2\",\"requestID\":\"原样回传 user 里的 request_id\","
+"\"algorithmVersion\":\"2.2.36\",\"policyVersion\":\"bob-core-p0-v17\","
+"\"evaluationSource\":\"cloud\",\"compositionMode\":\"bob\",\"decision\":\"ok\","
+"\"plans\":[{\"planID\":\"p1\",\"displayRank\":1,\"recommendationRank\":1,"
+"\"cropRect\":{\"x\":0.08,\"y\":0.04,\"width\":0.84,\"height\":0.92},"
+"\"subjectRect\":{\"x\":0.32,\"y\":0.18,\"width\":0.36,\"height\":0.62},"
+"\"shotSize\":\"halfBody\",\"placement\":\"center\",\"pose\":\"standing\","
+"\"cameraHeightAnchor\":\"eyes\",\"shotClassificationStatus\":\"classified\","
+"\"targetZoom\":1.3,\"zoom_action\":\"in\","
+"\"reason\":\"主体偏左，右移取景并推近到半身，留白更均衡\"}]}";
+
 
 // ================= 构图处理 =================
 static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse *, NSError *)) {
@@ -79,7 +256,7 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
         NSInputStream *s = req.HTTPBodyStream;
         [s open];
         NSMutableData *buf = [NSMutableData data];
-        uint8_t tmp[4096]; NSInteger n;
+        uint8_t tmp[8192]; NSInteger n;
         while ((n = [s read:tmp maxLength:sizeof(tmp)]) > 0) [buf appendBytes:tmp length:n];
         [s close];
         body = buf;
@@ -87,9 +264,17 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
     NSDictionary *f = parseMultipart(body, req.allHTTPHeaderFields[@"Content-Type"]);
     NSData *img = f[@"__image"];
     NSString *base = cfg(KBase), *key = cfg(KKey), *model = cfg(KModel);
+    NSString *requestID = f[@"request_id"] ?: @"00000000-0000-0000-0000-000000000000";
+
+    dk_log(@"compose req: fields=%@ image=%luB base=%@ model=%@",
+           [[f allKeys] componentsJoinedByString:@","],
+           (unsigned long)img.length, base.length ? @"set" : @"EMPTY", model.length ? model : @"EMPTY");
 
     if (!base.length || !model.length || !img.length) {
-        send(req, @{@"decision": @"no_person", @"plans": @[]}, cb);
+        send(req, @{@"protocolVersion": @"bob-2", @"requestID": requestID,
+                    @"algorithmVersion": @"2.2.36", @"policyVersion": @"bob-core-p0-v17",
+                    @"evaluationSource": @"cloud", @"compositionMode": @"bob",
+                    @"decision": @"no_person", @"plans": @[]}, cb);
         return;
     }
 
@@ -97,15 +282,15 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
     NSString *shot  = f[@"shot_type"] ?: @"auto";
     NSString *dist  = f[@"measured_subject_distance_m"] ?: @"";
     NSString *zoom  = f[@"current_zoom_ratio"] ?: @"1";
+    NSString *focal = f[@"scan_focal_length"] ?: @"";
 
     NSString *sys = cfg(KPrompt);
-    if (!sys.length) sys = @"你是人像构图导演。根据照片给出 1-3 个构图方案，只输出 JSON。";
+    if (!sys.length) sys = kDefaultPrompt;
+
     NSString *user = [NSString stringWithFormat:
-        @"shot_type=%@ compose_times=%@ 当前距离=%@m 当前倍率=%@\n"
-        @"输出：{\"decision\":\"ok\",\"plans\":[{\"planID\":\"p1\",\"shotSize\":\"halfBody|fullBody|closeUp|nineTenths|sevenTenths\","
-        @"\"placement\":\"left|center|right\",\"cropRect\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1},"
-        @"\"targetZoom\":1.5,\"target_distance_m\":1.6,\"zoom_action\":\"in|out|none\",\"composeReason\":\"中文一句话\",\"confidence\":0.8}]}",
-        shot, times, dist, zoom];
+        @"请按契约分析这张实时取景照片，输出 1-%@ 个可执行构图方案。\n"
+        @"参数：shot_type=%@, 当前倍率=%@x, 主体距离=%@m, 35mm等效焦距=%@mm, request_id=%@",
+        times, shot, zoom, dist.length ? dist : @"未知", focal.length ? focal : @"未知", requestID];
 
     NSDictionary *payload = @{@"model": model,
         @"messages": @[@{@"role": @"system", @"content": sys},
@@ -114,41 +299,79 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
                            @{@"type": @"image_url", @"image_url": @{@"url":
                                [NSString stringWithFormat:@"data:image/jpeg;base64,%@",
                                 [img base64EncodedStringWithOptions:0]]}}]}],
-        @"temperature": @0.4};
+        @"temperature": @0.3};
 
     NSString *url = [base stringByAppendingString:@"/chat/completions"];
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
     r.HTTPMethod = @"POST";
     [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     [r setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
-    r.timeoutInterval = 60;
+    r.timeoutInterval = 90;
     r.HTTPBody = jsonData(payload);
 
     void (^done)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *resp, NSError *e) {
+        NSDictionary *empty = @{@"protocolVersion": @"bob-2", @"requestID": requestID,
+                                @"algorithmVersion": @"2.2.36", @"policyVersion": @"bob-core-p0-v17",
+                                @"evaluationSource": @"cloud", @"compositionMode": @"bob",
+                                @"decision": @"no_person", @"plans": @[]};
         if (!d || e) {
-            send(req, @{@"decision": @"no_person", @"plans": @[]}, cb);
+            dk_log(@"compose upstream error: %@", e.localizedDescription);
+            send(req, empty, cb);
             return;
         }
         NSString *txt = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
-        NSRange a = [txt rangeOfString:@"{"];
-        NSRange b = [txt rangeOfString:@"}" options:NSBackwardsSearch];
-        if (a.location != NSNotFound && b.location > a.location) {
-            NSData *j = [[txt substringWithRange:NSMakeRange(a.location, b.location - a.location + 1)]
-                dataUsingEncoding:NSUTF8StringEncoding];
-            id obj = [NSJSONSerialization JSONObjectWithData:j options:0 error:nil];
-            if ([obj isKindOfClass:[NSDictionary class]]) {
-                NSDictionary *out = obj;
-                if (!out[@"plans"] && out[@"choices"]) {
-                    NSString *c = out[@"choices"][0][@"message"][@"content"];
-                    NSData *cd = [c dataUsingEncoding:NSUTF8StringEncoding];
-                    id o2 = cd ? [NSJSONSerialization JSONObjectWithData:cd options:0 error:nil] : nil;
-                    if ([o2 isKindOfClass:[NSDictionary class]]) out = o2;
-                }
-                send(req, out, cb);
-                return;
-            }
+        // 先看是不是 chat/completions 包了一层
+        id outer = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        NSString *content = nil;
+        if ([outer isKindOfClass:[NSDictionary class]] && outer[@"choices"]) {
+            content = outer[@"choices"][0][@"message"][@"content"];
         }
-        send(req, @{@"decision": @"no_person", @"plans": @[]}, cb);
+        NSString *json = content.length ? content : txt;
+        // 剥 ```json 围栏
+        NSRange fb = [json rangeOfString:@"```"];
+        if (fb.location != NSNotFound) {
+            NSMutableString *s = [NSMutableString string];
+            for (NSString *part in [json componentsSeparatedByString:@"```"]) {
+                if ([part hasPrefix:@"json"]) continue;
+                [s appendString:part];
+            }
+            json = s;
+        }
+        NSRange a = [json rangeOfString:@"{"];
+        NSRange b = [json rangeOfString:@"}" options:NSBackwardsSearch];
+        if (a.location == NSNotFound || b.location <= a.location) {
+            dk_log(@"compose: model returned no JSON: %@", [txt substringToIndex:MIN(300, txt.length)]);
+            send(req, empty, cb);
+            return;
+        }
+        NSData *jd = [[json substringWithRange:NSMakeRange(a.location, b.location - a.location + 1)]
+                      dataUsingEncoding:NSUTF8StringEncoding];
+        id obj = [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil];
+        if (![obj isKindOfClass:[NSDictionary class]]) { send(req, empty, cb); return; }
+
+        NSDictionary *o = obj;
+        // 有些模型会把整体再包一层
+        if (!o[@"plans"] && [o[@"result"] isKindOfClass:[NSDictionary class]]) o = o[@"result"];
+
+        NSString *decision = pickEnum(o[@"decision"], @[@"ok", @"no_person", @"need_subject_selection"], nil);
+        NSArray *plans = [o[@"plans"] isKindOfClass:[NSArray class]] ? o[@"plans"] : nil;
+        if (!decision) decision = plans.count ? @"ok" : @"no_person";
+        if (![decision isEqualToString:@"ok"]) plans = @[];
+
+        NSMutableArray *outPlans = [NSMutableArray array];
+        NSInteger i = 0;
+        for (id p in plans) {
+            if (i >= 3) break;
+            [outPlans addObject:normalizePlan(p, i, requestID, dist, zoom)];
+            i++;
+        }
+        if (!outPlans.count && [decision isEqualToString:@"ok"]) decision = @"no_person";
+
+        dk_log(@"compose ok: decision=%@ plans=%lu", decision, (unsigned long)outPlans.count);
+        send(req, @{@"protocolVersion": @"bob-2", @"requestID": requestID,
+                    @"algorithmVersion": @"2.2.36", @"policyVersion": @"bob-core-p0-v17",
+                    @"evaluationSource": @"cloud", @"compositionMode": @"bob",
+                    @"decision": decision, @"plans": outPlans}, cb);
     };
     [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:done] resume];
 }
@@ -176,7 +399,7 @@ static id stubFor(NSString *path) {
     return @{@"code": @0, @"message": @"ok"};
 }
 
-// ================= 拦截（NSURLProtocol，覆盖 Alamofire/AFNetworking） =================
+// ================= 拦截（NSURLProtocol） =================
 @interface DokaProtocol : NSURLProtocol @end
 
 @implementation DokaProtocol
@@ -187,6 +410,7 @@ static id stubFor(NSString *path) {
 - (void)startLoading {
     NSURLRequest *req = self.request;
     NSString *path = req.URL.path ?: @"";
+    dk_log(@"hit %@ %@", req.HTTPMethod, path);
     __weak typeof(self) weakSelf = self;
     void (^cb)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *resp, NSError *e) {
         id<NSURLProtocolClient> c = weakSelf.client;
@@ -205,6 +429,92 @@ static id stubFor(NSString *path) {
     }
 }
 @end
+
+// ================= 关键修复：让 App 自己的 URLSession 也走拦截 =================
+// NSURLProtocol registerClass 只覆盖 NSURLConnection/sharedSession；
+// Alamofire 自建 session 需要往 NSURLSessionConfiguration.protocolClasses 里塞。
+static BOOL gPatching = NO;
+
+static void dk_ensureProtocol(NSURLSessionConfiguration *cfg) {
+    if (!cfg || gPatching) return;
+    Class pc = objc_getClass("DokaProtocol");
+    if (!pc) return;
+
+    Ivar iv = class_getInstanceVariable([NSURLSessionConfiguration class], "_protocolClasses");
+    if (iv) {
+        id cur = object_getIvar(cfg, iv);
+        NSMutableArray *ps = [cur isKindOfClass:[NSArray class]] ? [cur mutableCopy] : [NSMutableArray array];
+        for (id c in ps) if ((Class)c == pc) return;
+        [ps insertObject:pc atIndex:0];
+        object_setIvar(cfg, iv, ps);
+        return;
+    }
+    NSArray *cur = nil;
+    @try { cur = [cfg protocolClasses]; } @catch (__unused NSException *e) { return; }
+    NSMutableArray *ps = cur ? [cur mutableCopy] : [NSMutableArray array];
+    for (id c in ps) if ((Class)c == pc) return;
+    [ps insertObject:pc atIndex:0];
+    gPatching = YES;
+    [cfg setProtocolClasses:ps];
+    gPatching = NO;
+}
+
+@interface NSURLSessionConfiguration (DokaFix) @end
+@implementation NSURLSessionConfiguration (DokaFix)
++ (NSURLSessionConfiguration *)dk_defaultSessionConfiguration {
+    NSURLSessionConfiguration *c = [self dk_defaultSessionConfiguration];
+    dk_ensureProtocol(c); return c;
+}
++ (NSURLSessionConfiguration *)dk_ephemeralSessionConfiguration {
+    NSURLSessionConfiguration *c = [self dk_ephemeralSessionConfiguration];
+    dk_ensureProtocol(c); return c;
+}
++ (NSURLSessionConfiguration *)dk_backgroundSessionConfigurationWithIdentifier:(NSString *)i {
+    NSURLSessionConfiguration *c = [self dk_backgroundSessionConfigurationWithIdentifier:i];
+    dk_ensureProtocol(c); return c;
+}
+- (instancetype)dk_init {
+    id c = [self dk_init];
+    dk_ensureProtocol(c); return c;
+}
+- (void)dk_setProtocolClasses:(NSArray *)a {
+    [self dk_setProtocolClasses:a];
+    dk_ensureProtocol(self);
+}
+- (NSArray *)dk_protocolClasses {
+    NSArray *a = [self dk_protocolClasses];
+    Class pc = objc_getClass("DokaProtocol");
+    if (pc && a && ![a containsObject:pc]) {
+        NSMutableArray *m = [a mutableCopy];
+        [m insertObject:pc atIndex:0];
+        return m;
+    }
+    return a;
+}
+@end
+
+static void dk_swizzleClass(Class cls, SEL orig, SEL repl) {
+    Method m1 = class_getClassMethod(cls, orig);
+    Method m2 = class_getClassMethod(cls, repl);
+    if (m1 && m2) method_exchangeImplementations(m1, m2);
+}
+static void dk_swizzleInst(Class cls, SEL orig, SEL repl) {
+    Method m1 = class_getInstanceMethod(cls, orig);
+    Method m2 = class_getInstanceMethod(cls, repl);
+    if (m1 && m2) method_exchangeImplementations(m1, m2);
+}
+
+static void dk_installSessionHooks(void) {
+    Class c = [NSURLSessionConfiguration class];
+    dk_swizzleClass(c, @selector(defaultSessionConfiguration), @selector(dk_defaultSessionConfiguration));
+    dk_swizzleClass(c, @selector(ephemeralSessionConfiguration), @selector(dk_ephemeralSessionConfiguration));
+    dk_swizzleClass(c, @selector(backgroundSessionConfigurationWithIdentifier:),
+                    @selector(dk_backgroundSessionConfigurationWithIdentifier:));
+    dk_swizzleInst(c, @selector(init), @selector(dk_init));
+    dk_swizzleInst(c, @selector(setProtocolClasses:), @selector(dk_setProtocolClasses:));
+    dk_swizzleInst(c, @selector(protocolClasses), @selector(dk_protocolClasses));
+    dk_log(@"session hooks installed");
+}
 
 // ================= 模型列表抽屉 =================
 @interface DokaModelSheet : UIViewController <UITableViewDataSource, UITableViewDelegate>
@@ -259,8 +569,8 @@ static id stubFor(NSString *path) {
 - (void)reload {
     [self.spin startAnimating];
     NSString *base = cfg(KBase), *key = cfg(KKey);
-    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:
-        [NSURL URLWithString:[base stringByAppendingString:@"/models"]]];
+    NSString *u = [base stringByAppendingString:@"/models"];
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:u]];
     [r setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
     r.timeoutInterval = 20;
     void (^done)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *resp, NSError *e) {
@@ -281,7 +591,8 @@ static id stubFor(NSString *path) {
             [self.table reloadData];
             if (!ids.count) {
                 UIAlertController *a = [UIAlertController alertControllerWithTitle:@"获取失败"
-                    message:@"检查接口地址 / Key，或手动填写模型名" preferredStyle:UIAlertControllerStyleAlert];
+                    message:(e ? e.localizedDescription : @"检查接口地址 / Key，或手动填写模型名")
+                    preferredStyle:UIAlertControllerStyleAlert];
                 [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
                 [self presentViewController:a animated:YES completion:nil];
             }
@@ -324,16 +635,15 @@ static id stubFor(NSString *path) {
     f.delegate = self;
     return f;
 }
-
 - (UILabel *)label:(NSString *)t {
     UILabel *l = [[UILabel alloc] init];
     l.text = t;
     l.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     l.textColor = [UIColor secondaryLabelColor];
+    l.numberOfLines = 0;
     l.translatesAutoresizingMaskIntoConstraints = NO;
     return l;
 }
-
 - (UIButton *)button:(NSString *)t action:(SEL)a {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     [b setTitle:t forState:UIControlStateNormal];
@@ -363,15 +673,18 @@ static id stubFor(NSString *path) {
     self.model.rightViewMode = UITextFieldViewModeAlways;
 
     self.prompt = [[UITextView alloc] init];
-    self.prompt.font = [UIFont systemFontOfSize:13];
+    self.prompt.font = [UIFont systemFontOfSize:12];
     self.prompt.layer.borderColor = [UIColor separatorColor].CGColor;
     self.prompt.layer.borderWidth = 1;
     self.prompt.layer.cornerRadius = 8;
-    self.prompt.text = cfg(KPrompt);
+    self.prompt.text = cfg(KPrompt).length ? cfg(KPrompt) : kDefaultPrompt;
     self.prompt.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.prompt.heightAnchor constraintEqualToConstant:110].active = YES;
+    [self.prompt.heightAnchor constraintEqualToConstant:180].active = YES;
 
     self.status = [self label:@"未测试"];
+
+    UIButton *resetPrompt = [self button:@"恢复默认提示词" action:@selector(resetPrompt)];
+    UIButton *viewLog = [self button:@"查看拦截日志" action:@selector(showLog)];
 
     UIScrollView *sv = [[UIScrollView alloc] init];
     sv.translatesAutoresizingMaskIntoConstraints = NO;
@@ -380,9 +693,11 @@ static id stubFor(NSString *path) {
         [self label:@"接口地址（OpenAI 兼容，含 /v1）"], self.base,
         [self label:@"API Key"], self.key,
         [self label:@"模型（点右侧「选」拉取列表）"], self.model,
-        [self label:@"系统提示词"], self.prompt,
+        [self label:@"系统提示词（按 Bob 契约输出 JSON）"], self.prompt,
+        resetPrompt,
         [self button:@"测试连接" action:@selector(test)],
         [self button:@"保存" action:@selector(save)],
+        viewLog,
         self.status]];
     st.axis = UILayoutConstraintAxisVertical;
     st.spacing = 10;
@@ -402,7 +717,8 @@ static id stubFor(NSString *path) {
         [st.widthAnchor constraintEqualToAnchor:sv.widthAnchor constant:-32],
     ]];
 
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(close)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(close)];
 }
 
 - (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
@@ -414,6 +730,23 @@ static id stubFor(NSString *path) {
     setCfg(KPrompt, self.prompt.text);
     self.status.text = @"已保存";
     self.status.textColor = [UIColor systemGreenColor];
+}
+
+- (void)resetPrompt {
+    self.prompt.text = kDefaultPrompt;
+    setCfg(KPrompt, kDefaultPrompt);
+    self.status.text = @"已恢复默认提示词";
+    self.status.textColor = [UIColor systemGreenColor];
+}
+
+- (void)showLog {
+    NSString *s = [NSString stringWithContentsOfFile:dk_logPath() encoding:NSUTF8StringEncoding error:nil];
+    if (!s.length) s = @"（还没有日志）";
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"拦截日志"
+        message:[s substringFromIndex:MAX(0, (NSInteger)s.length - 1500)]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
 }
 
 - (void)pickModel {
@@ -460,31 +793,98 @@ static id stubFor(NSString *path) {
 - (BOOL)textFieldShouldReturn:(UITextField *)f { [f resignFirstResponder]; return YES; }
 @end
 
-// ================= 入口 =================
+// ================= 入口：挂到「我的」页 =================
 @interface DokaProxy : NSObject
 + (instancetype)shared;
 - (void)openSettings;
 @end
 
-static void installEntry(void) {
-    UIWindow *win = nil;
-    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-        if (![s isKindOfClass:[UIWindowScene class]]) continue;
-        for (UIWindow *w in ((UIWindowScene *)s).windows) { if (w.isKeyWindow) { win = w; break; } }
+static BOOL gMineHooked = NO;
+static char kMineEntryKey;
+
+static Class dk_mineClass(void) {
+    Class c = NSClassFromString(@"_TtC6Follow18MineViewController");
+    if (c) return c;
+    c = NSClassFromString(@"MineViewController");
+    if (c) return c;
+    unsigned int n = 0;
+    Class *list = objc_copyClassList(&n);
+    Class found = Nil;
+    for (unsigned int i = 0; i < n; i++) {
+        const char *nm = class_getName(list[i]);
+        if (nm && strstr(nm, "MineViewController")) { found = list[i]; break; }
     }
-    if (!win) return;
+    free(list);
+    return found;
+}
+
+static UIButton *dk_makeEntryButton(void) {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    b.frame = CGRectMake(win.bounds.size.width - 56, 120, 44, 44);
-    b.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.35];
-    b.layer.cornerRadius = 22;
-    [b setTitle:@"⚙︎" forState:UIControlStateNormal];
-    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [b setTitle:@"AI 模型设置" forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    b.backgroundColor = [UIColor tertiarySystemFillColor];
+    b.layer.cornerRadius = 14;
+    b.contentEdgeInsets = UIEdgeInsetsMake(6, 12, 6, 12);
+    b.translatesAutoresizingMaskIntoConstraints = NO;
     [b addTarget:[DokaProxy shared] action:@selector(openSettings) forControlEvents:UIControlEventTouchUpInside];
-    [win addSubview:b];
+    return b;
+}
+
+static void dk_installMineEntry(UIViewController *vc) {
+    if (!vc || objc_getAssociatedObject(vc, &kMineEntryKey)) return;
+    objc_setAssociatedObject(vc, &kMineEntryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    UIButton *b = dk_makeEntryButton();
+    [vc.view addSubview:b];
+    [NSLayoutConstraint activateConstraints:@[
+        [b.trailingAnchor constraintEqualToAnchor:vc.view.safeAreaLayoutGuide.trailingAnchor constant:-14],
+        [b.topAnchor constraintEqualToAnchor:vc.view.safeAreaLayoutGuide.topAnchor constant:10],
+    ]];
+    [vc.view bringSubviewToFront:b];
+    gMineHooked = YES;
+    dk_log(@"mine entry installed on %@", NSStringFromClass([vc class]));
+}
+
+static void dk_mineViewDidLoad(id self, SEL _cmd) {
+    SEL orig = NSSelectorFromString(@"dk_origViewDidLoad");
+    IMP imp = class_getMethodImplementation(object_getClass(self), orig);
+    if (imp) ((void (*)(id, SEL))imp)(self, orig);
+    dk_installMineEntry(self);
+}
+
+static BOOL gMineSwizzled = NO;
+
+static void dk_hookMine(void) {
+    if (gMineSwizzled) return;
+    Class c = dk_mineClass();
+    if (!c) { dk_log(@"mine class not found"); return; }
+    SEL sel = @selector(viewDidLoad);
+    Method m = class_getInstanceMethod(c, sel);
+    if (!m) { dk_log(@"mine viewDidLoad missing"); return; }
+    IMP orig = method_getImplementation(m);
+    const char *types = method_getTypeEncoding(m);
+    class_addMethod(c, NSSelectorFromString(@"dk_origViewDidLoad"), orig, types);
+    class_replaceMethod(c, sel, (IMP)dk_mineViewDidLoad, types);
+    gMineSwizzled = YES;
+    dk_log(@"mine hooked: %s", class_getName(c));
+}
+
+static void dk_retryMine(int tries);
+
+static void dk_retryMine(int tries) {
+    if (gMineHooked) return;
+    dk_hookMine();
+    if (gMineHooked) return;
+    if (tries >= 15) { dk_log(@"mine hook gave up"); return; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ dk_retryMine(tries + 1); });
 }
 
 @implementation DokaProxy
-+ (instancetype)shared { static DokaProxy *p; static dispatch_once_t o; dispatch_once(&o, ^{ p = [DokaProxy new]; }); return p; }
++ (instancetype)shared {
+    static DokaProxy *p; static dispatch_once_t o;
+    dispatch_once(&o, ^{ p = [DokaProxy new]; }); return p;
+}
 - (void)openSettings {
     UIViewController *vc = nil;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
@@ -493,6 +893,7 @@ static void installEntry(void) {
             if (w.isKeyWindow) { vc = w.rootViewController; break; }
         }
     }
+    if (!vc) return;
     while (vc.presentedViewController) vc = vc.presentedViewController;
     UINavigationController *nav = [[UINavigationController alloc]
         initWithRootViewController:[DokaSettingsVC new]];
@@ -503,8 +904,10 @@ static void installEntry(void) {
 
 __attribute__((constructor))
 static void doka_init(void) {
-    NSLog(@"[doka-tweak] loaded");
+    dk_log(@"==== doka-tweak loaded ====");
     [NSURLProtocol registerClass:[DokaProtocol class]];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ installEntry(); });
+    dk_installSessionHooks();
+
+    // 「我的」页类可能延迟注册，重试几次
+    dk_retryMine(0);
 }
