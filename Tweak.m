@@ -729,6 +729,32 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
             envelope[@"headHeight"] = @(sh * 0.16);
             envelope[@"bodyRegion"] = sub ?: @{@"x": @0.3, @"y": @0.1,
                                                @"width": @0.4, @"height": @0.8};
+            // 若 Documents/doka_resp.json 存在，用它的字段覆盖（便于在设备上试契约）
+            @try {
+                NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+                NSString *op = [docs stringByAppendingPathComponent:@"doka_resp.json"];
+                if ([[NSFileManager defaultManager] fileExistsAtPath:op]) {
+                    NSData *od = [NSData dataWithContentsOfFile:op];
+                    id ov = od ? [NSJSONSerialization JSONObjectWithData:od options:0 error:nil] : nil;
+                    if ([ov isKindOfClass:[NSDictionary class]]) {
+                        NSMutableDictionary *merged = [envelope mutableCopy];
+                        for (NSString *k in ov) {
+                            id v = ov[k];
+                            if ([k isEqualToString:@"plans"] && [v isKindOfClass:[NSArray class]]) {
+                                NSMutableArray *np = [NSMutableArray array];
+                                NSInteger j = 0;
+                                for (id one in v) { [np addObject:normalizePlan(one, j, dist, zoom)]; j++; }
+                                merged[@"plans"] = np;
+                            } else {
+                                merged[k] = v;
+                            }
+                        }
+                        envelope = merged;
+                        dk_log(@"compose: 已用 doka_resp.json 覆盖响应（%lu 键）", (unsigned long)ov.count);
+                    }
+                }
+            } @catch (NSException *ex) { dk_log(@"resp override 异常 %@", ex.reason); }
+
             NSData *dbg = jsonData(envelope);
             NSString *dstr = [[NSString alloc] initWithData:dbg encoding:NSUTF8StringEncoding];
             if (dstr.length > 900) dstr = [dstr substringToIndex:900];
