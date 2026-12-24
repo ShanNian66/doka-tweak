@@ -32,7 +32,7 @@ jobs:
             -dynamiclib -fobjc-arc -O2 -fuse-ld=lld \
             -isysroot "$SDK" \
             -F"$SDK/System/Library/Frameworks" \
-            -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore \
+            -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -framework WebKit \
             -install_name @executable_path/Frameworks/dokaTweak.dylib \
             Tweak.m -o dokaTweak.dylib 2>&1 | tee build.log
           ls -lh dokaTweak.dylib
