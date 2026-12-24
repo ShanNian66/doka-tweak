@@ -1043,6 +1043,20 @@ static void dk_swz(Class cls, SEL orig, SEL repl, BOOL clsMethod) {
     }
 }
 
+// 全量请求日志：抓 App 在构图之后到底还请求了什么
+@interface NSURLSession (DokaLog) @end
+@implementation NSURLSession (DokaLog)
+- (NSURLSessionDataTask *)dk_dataTaskWithRequest:(NSURLRequest *)req
+                               completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))h {
+    @try {
+        NSString *u = req.URL.absoluteString ?: @"";
+        if (u.length > 220) u = [u substringToIndex:220];
+        dk_log(@"[NET] %@ %@", req.HTTPMethod, u);
+    } @catch (__unused NSException *e) { }
+    return [self dk_dataTaskWithRequest:req completionHandler:h];
+}
+@end
+
 @interface NSURLSessionConfiguration (DokaFix) @end
 @implementation NSURLSessionConfiguration (DokaFix)
 + (NSURLSessionConfiguration *)dk_defaultSessionConfiguration {
@@ -1178,6 +1192,15 @@ static void dk_installNetHooks(void) {
             dk_log(@"SKPaymentQueue 未找到");
         }
     } @catch (NSException *ex) { dk_log(@"storekit 异常 %@", ex.reason); }
+
+    // step 7: 全量请求日志
+    gStep = 7;
+    @try {
+        Method m1 = class_getInstanceMethod([NSURLSession class], @selector(dataTaskWithRequest:completionHandler:));
+        Method m2 = class_getInstanceMethod([NSURLSession class], @selector(dk_dataTaskWithRequest:completionHandler:));
+        if (m1 && m2) { method_exchangeImplementations(m1, m2); dk_log(@"swz 安装 全量请求日志"); }
+        else dk_log(@"全量请求日志 hook 未找到");
+    } @catch (NSException *ex) { dk_log(@"net log 异常 %@", ex.reason); }
 
     // step 4: WKWebView（协议页本地渲染）
     gStep = 4;
