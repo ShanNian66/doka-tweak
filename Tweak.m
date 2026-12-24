@@ -457,7 +457,13 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
     } mutableCopy];
 
     if (!base.length || !model.length || !img.length) {
-        dk_log(@"compose: 配置不全或缺图 → no_person");
+        NSMutableArray *miss = [NSMutableArray array];
+        if (!base.length)  [miss addObject:@"接口地址"];
+        if (!model.length) [miss addObject:@"模型名"];
+        if (!img.length)   [miss addObject:@"图片"];
+        NSString *m = [miss componentsJoinedByString:@"、"];
+        dk_log(@"compose: 配置不全（缺 %@）→ no_person", m);
+        dk_alertMissing(m);
         send(req, envelope, cb);
         return;
     }
@@ -966,6 +972,43 @@ static UIWindow *dk_keyWindow(void) {
     return fallback;
 }
 
+static UIViewController *dk_topVC(void) {
+    UIViewController *vc = nil;
+    @try {
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+            if (![s isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)s).windows)
+                if (w.isKeyWindow) { vc = w.rootViewController; break; }
+        }
+        while (vc.presentedViewController) vc = vc.presentedViewController;
+    } @catch (__unused NSException *e) { }
+    return vc;
+}
+
+// 配置不全时明确告诉用户缺什么（而不是静默返回 no_person）
+static void dk_alertMissing(NSString *missing) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            UIViewController *vc = dk_topVC();
+            if (!vc) return;
+            if ([vc isKindOfClass:[UIAlertController class]]) return;
+            UIAlertController *a = [UIAlertController
+                alertControllerWithTitle:@"AI 模型还没配好"
+                message:[NSString stringWithFormat:@"缺少：%@\n\n点「去设置」填写后重新拍一次。", missing]
+                preferredStyle:UIAlertControllerStyleAlert];
+            [a addAction:[UIAlertAction actionWithTitle:@"去设置"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *x) {
+                [[DokaProxy shared] openSettings];
+            }]];
+            [a addAction:[UIAlertAction actionWithTitle:@"知道了"
+                                                  style:UIAlertActionStyleCancel
+                                                handler:nil]];
+            [vc presentViewController:a animated:YES completion:nil];
+        } @catch (__unused NSException *e) { }
+    });
+}
+
 static void dk_installPill(void) {
     UIWindow *w = dk_keyWindow();
     if (!w) return;
@@ -1346,8 +1389,58 @@ static void dk_pollUI(int ticks) {
     setCfg(KPrompt, self.prompt.text);
     setCfg(@"dk_secmode", [self.secmode.text stringByTrimmingCharactersInSet:
                            [NSCharacterSet whitespaceCharacterSet]]);
+
+    NSString *model = [cfg(KModel) stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceCharacterSet]];
+    if (!model.length) {
+        self.status.text = @"模型名为空，正在自动获取…";
+        self.status.textColor = [UIColor systemOrangeColor];
+        [self autoFillModel];
+        return;
+    }
     self.status.text = @"已保存";
     self.status.textColor = [UIColor systemGreenColor];
+}
+
+// 模型名为空时自动拉 /models 并选中第一个
+- (void)autoFillModel {
+    NSString *base = [cfg(KBase) stringByTrimmingCharactersInSet:
+                      [NSCharacterSet whitespaceCharacterSet]];
+    NSString *key = cfg(KKey);
+    if (!base.length) {
+        self.status.text = @"接口地址也为空，无法自动获取模型";
+        self.status.textColor = [UIColor systemRedColor];
+        return;
+    }
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:[base stringByAppendingString:@"/models"]]];
+    [r setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
+    r.timeoutInterval = 20;
+    void (^done)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *resp, NSError *e) {
+        NSString *first = nil;
+        if (d) {
+            id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+            id list = obj[@"data"] ?: obj[@"models"] ?: obj;
+            if ([list isKindOfClass:[NSArray class]] && [list count]) {
+                id m = [list firstObject];
+                first = [m isKindOfClass:[NSString class]] ? m : (m[@"id"] ?: m[@"name"]);
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([first isKindOfClass:[NSString class]] && first.length) {
+                self.model.text = first;
+                setCfg(KModel, first);
+                dk_log(@"自动选中模型：%@", first);
+                self.status.text = [NSString stringWithFormat:@"已自动选中模型：%@", first];
+                self.status.textColor = [UIColor systemGreenColor];
+            } else {
+                self.status.text = e ? [NSString stringWithFormat:@"取模型失败：%@", e.localizedDescription]
+                                     : @"没取到模型列表，请手填模型名";
+                self.status.textColor = [UIColor systemRedColor];
+            }
+        });
+    };
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:done] resume];
 }
 
 - (void)resetPrompt {
