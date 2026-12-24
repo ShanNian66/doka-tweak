@@ -771,28 +771,7 @@ static void dk_pollMine(int ticks) {
     }
 }
 
-@implementation DokaProxy
-+ (instancetype)shared {
-    static DokaProxy *p; static dispatch_once_t o;
-    dispatch_once(&o, ^{ p = [DokaProxy new]; }); return p;
-}
-- (void)openSettings {
-    @try {
-        UIViewController *vc = nil;
-        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-            if (![s isKindOfClass:[UIWindowScene class]]) continue;
-            for (UIWindow *w in ((UIWindowScene *)s).windows)
-                if (w.isKeyWindow) { vc = w.rootViewController; break; }
-        }
-        if (!vc) return;
-        while (vc.presentedViewController) vc = vc.presentedViewController;
-        UINavigationController *nav = [[UINavigationController alloc]
-            initWithRootViewController:[DokaSettingsVC new]];
-        nav.modalPresentationStyle = UIModalPresentationPageSheet;
-        [vc presentViewController:nav animated:YES completion:nil];
-    } @catch (NSException *ex) { dk_log(@"openSettings 异常 %@", ex.reason); }
-}
-@end
+
 
 // ================= 模型列表抽屉 =================
 @interface DokaModelSheet : UIViewController <UITableViewDataSource, UITableViewDelegate>
@@ -1094,6 +1073,29 @@ static void dk_pollMine(int ticks) {
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)f { [f resignFirstResponder]; return YES; }
+@end
+
+@implementation DokaProxy
++ (instancetype)shared {
+    static DokaProxy *p; static dispatch_once_t o;
+    dispatch_once(&o, ^{ p = [DokaProxy new]; }); return p;
+}
+- (void)openSettings {
+    @try {
+        UIViewController *vc = nil;
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+            if (![s isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)s).windows)
+                if (w.isKeyWindow) { vc = w.rootViewController; break; }
+        }
+        if (!vc) return;
+        while (vc.presentedViewController) vc = vc.presentedViewController;
+        UINavigationController *nav = [[UINavigationController alloc]
+            initWithRootViewController:[DokaSettingsVC new]];
+        nav.modalPresentationStyle = UIModalPresentationPageSheet;
+        [vc presentViewController:nav animated:YES completion:nil];
+    } @catch (NSException *ex) { dk_log(@"openSettings 异常 %@", ex.reason); }
+}
 @end
 
 // ================= 启动 =================
