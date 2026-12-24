@@ -20,6 +20,14 @@
 
 @class DokaSettingsVC;
 
+// 用来把 DCAppAttestService.isSupported 换回 NO，逼客户端走 legacy 凭证通道
+@interface DokaFakeAttest : NSObject
++ (BOOL)isSupported;
+@end
+@implementation DokaFakeAttest
++ (BOOL)isSupported { return NO; }
+@end
+
 static NSString *const KBase    = @"dk_base";
 static NSString *const KKey     = @"dk_key";
 static NSString *const KModel   = @"dk_model";
@@ -31,6 +39,10 @@ static NSString *cfg(NSString *k) {
 }
 static void setCfg(NSString *k, NSString *v) {
     [[NSUserDefaults standardUserDefaults] setObject:(v ?: @"") forKey:k];
+}
+static NSString *cfgOr(NSString *k, NSString *def) {
+    NSString *v = [[NSUserDefaults standardUserDefaults] stringForKey:k];
+    return v.length ? v : def;
 }
 static BOOL netHookEnabled(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:KNetHook];
@@ -481,24 +493,88 @@ static NSDictionary *vipDetail(void) {
     return m;
 }
 static id stubFor(NSString *path) {
+    // 远程配置：字段来自二进制 FWDokaAppConfigKey
+    if ([path containsString:@"/app/config_doka"]) {
+        return @{
+            @"show_redeem_code_entry": @NO,
+            @"show_gift_card_entry": @NO,
+            @"show_aliyun_on_first_ai_compose": @NO,
+            @"show_complete_copywriting": @NO,
+            @"ai_photographer_enabled": @YES,
+            @"ai_security_mode": cfgOr(@"dk_secmode", @"off"),
+            @"commercial_welcome": @NO,
+            @"retouch_showcase": @NO,
+            @"free_ai_compose_daily_cnt": @9999,
+            @"plus_ai_compose_daily_cnt": @9999,
+            @"free_ai_filter_daily_cnt": @9999,
+            @"plus_ai_filter_daily_cnt": @9999,
+            @"before_image_url": @"",
+            @"cover_image_url_en": @"",
+            @"before_image_url_en": @""
+        };
+    }
+    if ([path containsString:@"/common/camera_info"])
+        return @{@"ai_photographer_enabled": @YES, @"ai_security_mode": cfgOr(@"dk_secmode", @"off"),
+                 @"camera_info": @{}, @"status": @"ok", @"code": @0};
+
     if ([path hasSuffix:@"/app/version_doka"])
         return @{@"version": @"2.2.36", @"build": @17, @"force_update": @NO, @"notice": @""};
     if ([path containsString:@"/apple/vip-detail"])
         return vipDetail();
+
+    // ---- 安全层：超集字段，Codable 会忽略多余键 ----
+    if ([path containsString:@"/security/v1/challenges"]) {
+        return @{@"challenge_id": @"local-challenge",
+                 @"challenge_nonce": @"local-nonce",
+                 @"nonce": @"local-nonce",
+                 @"challenge": @"local-challenge",
+                 @"installation_id": @"local",
+                 @"key_id": @"local-key",
+                 @"ticket_id": @"local-ticket",
+                 @"policy_id": @"bob-core-p0-v17",
+                 @"proof_level": @"legacy",
+                 @"proof_type": @"legacy",
+                 @"issued_at_ms": @([[NSDate date] timeIntervalSince1970] * 1000),
+                 @"expires_at_ms": @(([[NSDate date] timeIntervalSince1970] + 300) * 1000),
+                 @"server_time_ms": @([[NSDate date] timeIntervalSince1970] * 1000),
+                 @"expires_in": @300};
+    }
+    if ([path containsString:@"/security/v1/installations/credentials"] ||
+        [path containsString:@"/security/v1/installations/attest"]) {
+        return @{@"installation_id": @"local", @"key_id": @"local-key",
+                 @"ticket_id": @"local-ticket", @"ticket": @"local-ticket",
+                 @"verified": @YES, @"attestation": @"",
+                 @"proof_level": @"legacy", @"proof_type": @"legacy",
+                 @"policy_id": @"bob-core-p0-v17",
+                 @"policy_versions": @[@"romy-p0-v17", @"bob-core-p0-v17"],
+                 @"issued_at_ms": @([[NSDate date] timeIntervalSince1970] * 1000),
+                 @"expires_at_ms": @(([[NSDate date] timeIntervalSince1970] + 86400) * 1000),
+                 @"expires_in": @86400};
+    }
+    if ([path containsString:@"/security/v1/installations"]) {
+        return @{@"installation_id": @"local", @"key_id": @"local-key",
+                 @"ticket_id": @"local-ticket", @"ticket": @"local-ticket",
+                 @"verified": @YES, @"legacy_device_uuid": @"local-legacy-uuid",
+                 @"is_legacy": @YES, @"proof_level": @"legacy",
+                 @"policy_id": @"bob-core-p0-v17",
+                 @"policy_versions": @[@"romy-p0-v17", @"bob-core-p0-v17"],
+                 @"issued_at_ms": @([[NSDate date] timeIntervalSince1970] * 1000),
+                 @"expires_at_ms": @(([[NSDate date] timeIntervalSince1970] + 86400) * 1000),
+                 @"expires_in": @86400};
+    }
     if ([path containsString:@"/security/v1/sessions"]) {
         NSMutableDictionary *m = [entitlementFields() mutableCopy];
         [m addEntriesFromDictionary:@{
             @"session_id": @"local-session", @"ticket": @"local-ticket",
-            @"installation_id": @"local", @"expires_in": @86400,
+            @"ticket_id": @"local-ticket", @"installation_id": @"local",
+            @"proof_level": @"legacy", @"policy_id": @"bob-core-p0-v17",
+            @"expires_at_ms": @(([[NSDate date] timeIntervalSince1970] + 86400) * 1000),
+            @"server_time_ms": @([[NSDate date] timeIntervalSince1970] * 1000),
+            @"expires_in": @86400,
             @"user": @{@"id": @"local", @"nickname": @"本地用户", @"vip": @YES,
                        @"retouch_balance": @9999, @"avatar": @""}}];
         return m;
     }
-    if ([path containsString:@"/security/v1/installations"])
-        return @{@"installation_id": @"local", @"ticket": @"local-ticket", @"verified": @YES,
-                 @"policy_versions": @[@"romy-p0-v17", @"bob-core-p0-v17"], @"expires_in": @86400};
-    if ([path containsString:@"/security/v1/challenges"])
-        return @{@"challenge": @"local", @"nonce": @"local", @"expires_in": @300};
     if ([path containsString:@"/security/v1/entitlements/restore"]) {
         NSMutableDictionary *m = [entitlementFields() mutableCopy];
         m[@"vip"] = @YES;
@@ -509,7 +585,10 @@ static id stubFor(NSString *path) {
     if ([path containsString:@"/retouch/"])
         return @{@"balance": @9999, @"status": @"ok", @"available_credits": @9999};
     if ([path containsString:@"/security/v1/identity/refresh"])
-        return @{@"ticket": @"local-ticket", @"expires_in": @86400};
+        return @{@"ticket": @"local-ticket", @"ticket_id": @"local-ticket",
+                 @"proof_level": @"legacy",
+                 @"expires_at_ms": @(([[NSDate date] timeIntervalSince1970] + 86400) * 1000),
+                 @"expires_in": @86400};
     if ([path containsString:@"/user_agreement"])
         return @{@"show": @NO, @"url": @""};
     if ([path containsString:@"/security/v1/invitations/config"])
@@ -695,6 +774,26 @@ static void dk_installNetHooks(void) {
            @selector(dk_defaultSessionConfiguration), YES);
     dk_swz([NSURLSessionConfiguration class], @selector(ephemeralSessionConfiguration),
            @selector(dk_ephemeralSessionConfiguration), YES);
+
+    // step 5: 关闭 App Attest（重签包拿不到 devicecheck 权限，必然失败）
+    gStep = 5;
+    dk_log(@"安装 step5: DCAppAttestService.isSupported -> NO");
+    @try {
+        Class dc = objc_getClass("DCAppAttestService");
+        Class fake = objc_getClass("DokaFakeAttest");
+        if (dc && fake) {
+            Method src = class_getClassMethod(fake, @selector(isSupported));
+            Method dst = class_getClassMethod(dc, @selector(isSupported));
+            if (src && dst) {
+                method_exchangeImplementations(src, dst);
+                dk_log(@"swz 安装 DCAppAttestService.isSupported");
+            } else {
+                dk_log(@"DCAppAttestService.isSupported 未找到");
+            }
+        } else {
+            dk_log(@"DCAppAttestService 类不存在");
+        }
+    } @catch (NSException *ex) { dk_log(@"attest swz 异常 %@", ex.reason); }
 
     // step 4: WKWebView（协议页本地渲染）
     gStep = 4;
@@ -886,7 +985,7 @@ static void dk_pollUI(int ticks) {
 
 // ================= 设置页 =================
 @interface DokaSettingsVC : UIViewController <UITextFieldDelegate>
-@property (nonatomic, strong) UITextField *base, *key, *model;
+@property (nonatomic, strong) UITextField *base, *key, *model, *secmode;
 @property (nonatomic, strong) UITextView *prompt;
 @property (nonatomic, strong) UILabel *status;
 @property (nonatomic, strong) UISwitch *netSwitch;
@@ -944,6 +1043,9 @@ static void dk_pollUI(int ticks) {
     self.model.rightView = pick;
     self.model.rightViewMode = UITextFieldViewModeAlways;
 
+    self.secmode = [self field:@"off" secure:NO];
+    self.secmode.text = cfgOr(@"dk_secmode", @"off");
+
     self.prompt = [[UITextView alloc] init];
     self.prompt.font = [UIFont systemFontOfSize:12];
     self.prompt.layer.borderColor = [UIColor separatorColor].CGColor;
@@ -977,6 +1079,7 @@ static void dk_pollUI(int ticks) {
         [self label:@"接口地址（OpenAI 兼容，含 /v1）"], self.base,
         [self label:@"API Key"], self.key,
         [self label:@"模型（点右侧「选」拉取列表）"], self.model,
+        [self label:@"安全模式（ai_security_mode，默认 off）"], self.secmode,
         [self label:@"系统提示词（按 Bob 契约输出 JSON）"], self.prompt,
         [self button:@"恢复默认提示词" action:@selector(resetPrompt)],
         [self button:@"测试连接" action:@selector(test)],
@@ -1023,6 +1126,8 @@ static void dk_pollUI(int ticks) {
     setCfg(KKey, self.key.text);
     setCfg(KModel, self.model.text);
     setCfg(KPrompt, self.prompt.text);
+    setCfg(@"dk_secmode", [self.secmode.text stringByTrimmingCharactersInSet:
+                           [NSCharacterSet whitespaceCharacterSet]]);
     self.status.text = @"已保存";
     self.status.textColor = [UIColor systemGreenColor];
 }
