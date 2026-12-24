@@ -138,6 +138,18 @@ static NSString *cfgOr(NSString *k, NSString *def) {
 static NSString *const KForceLocal = @"dk_force_local";
 
 // 把构图引擎切到本地（AIComposeEngineMode = cloud | local）
+// 旧版提示词含保守的「身高不足画面 15%」判定，迁移到新版
+static void dk_migratePrompt(void) {
+    @try {
+        NSString *cur = [[NSUserDefaults standardUserDefaults] stringForKey:KPrompt];
+        if (!cur.length) return;
+        if ([cur containsString:@"身高不足画面 15%"]) {
+            setCfg(KPrompt, kDefaultPrompt);
+            dk_log(@"提示词已迁移到新版（放宽无人判定）");
+        }
+    } @catch (__unused NSException *e) { }
+}
+
 static void dk_applyEngineMode(void) {
     BOOL force = [[NSUserDefaults standardUserDefaults] boolForKey:KForceLocal];
     if (!force) {
@@ -1686,6 +1698,7 @@ static void doka_init(void) {
         dk_installCrashHandlers();
         NSSetUncaughtExceptionHandler(dk_uncaught);
         dk_loadBundleConf();
+        dk_migratePrompt();
         const char *boot = "\n==== doka-tweak v4 boot ====\n";
         dk_write_raw(boot, strlen(boot));
     } @catch (__unused NSException *e) { }
