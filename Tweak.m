@@ -408,8 +408,9 @@ static NSDictionary *normalizePlan(id p, NSInteger idx, NSString *dist, NSString
     o[@"zoom_action"] = za;
     o[@"reason"] = reason;
     o[@"composeReason"] = reason;
-    if ([p[@"filterID"] isKindOfClass:[NSString class]])   o[@"filterID"] = p[@"filterID"];
-    if ([p[@"filterName"] isKindOfClass:[NSString class]]) o[@"filterName"] = p[@"filterName"];
+    o[@"poseCues"] = @[];
+    o[@"filterID"] = [p[@"filterID"] isKindOfClass:[NSString class]] ? p[@"filterID"] : @"";
+    o[@"filterName"] = [p[@"filterName"] isKindOfClass:[NSString class]] ? p[@"filterName"] : @"";
     return o;
 }
 
