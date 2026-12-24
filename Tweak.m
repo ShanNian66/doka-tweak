@@ -286,8 +286,23 @@ static void send426(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse *, NSE
     h[@"X-Doka-Free-Compose-Remaining"] = @"9999";
     h[@"X-Doka-Free-Compose-Ledger"] = @"local";
     h[@"X-Doka-Free-Compose-Reset-At"] = @"0";
+    dk_log(@"[V2] ← 426 body=%@", [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]);
     NSHTTPURLResponse *r = [[NSHTTPURLResponse alloc] initWithURL:req.URL
                                                       statusCode:426
+                                                     HTTPVersion:@"HTTP/1.1"
+                                                    headerFields:h];
+    cb(d, r, nil);
+}
+
+// 空 JSON 实验：200 + {} ，用于让客户端解码错误暴露期望类型
+static void sendEmpty(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse *, NSError *)) {
+    NSData *d = [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableDictionary *h = [NSMutableDictionary dictionary];
+    h[@"Content-Type"] = @"application/json";
+    h[@"X-Doka-AI-Security-Mode"] = @"compatibility";
+    dk_log(@"[V2] ← 200 body={}");
+    NSHTTPURLResponse *r = [[NSHTTPURLResponse alloc] initWithURL:req.URL
+                                                      statusCode:200
                                                      HTTPVersion:@"HTTP/1.1"
                                                     headerFields:h];
     cb(d, r, nil);
@@ -1029,10 +1044,17 @@ static NSData *dk_readBody(NSURLRequest *req) {
                 send(req, @{@"code": @0, @"status": @"ok"}, cb);
                 return;
             }
-            // /ai_camera/v2：客户端只认 426 + secure_client_required，不解析 body
+            // /ai_camera/v2：模式 0=426 secure_client_required（门禁唯一通过条件）
+            //               模式 1=200 空 JSON {}（用于暴露客户端期望的响应类型）
             if ([path hasSuffix:@"/v2"] || [path containsString:@"/ai_camera/v2"]) {
-                dk_log(@"compose: → 426 secure_client_required（触发客户端兼容路径）");
-                send426(req, cb);
+                NSData *rb = dk_readBody(req);
+                NSString *rt = [[NSString alloc] initWithData:rb encoding:NSUTF8StringEncoding] ?: @"";
+                dk_log(@"[V2] 请求体 %luB >>> %@", (unsigned long)rb.length,
+                       rt.length > 600 ? [rt substringToIndex:600] : rt);
+                NSInteger vm = [[NSUserDefaults standardUserDefaults] integerForKey:@"dk_v2mode"];
+                dk_log(@"[V2] 响应模式 = %ld", (long)vm);
+                if (vm == 1) sendEmpty(req, cb);
+                else         send426(req, cb);
                 return;
             }
 
@@ -1834,6 +1856,7 @@ static void dk_localTick(int n) {
         [self button:@"保存" action:@selector(save)],
         [self label:@"拦截增强：拦截 App 自己的构图请求并转发给你的模型。"
                    "关闭时 App 行为同原版（构图会报域名错误）。"], netRow,
+        [self button:@"v2 响应模式（426 / 空 {}）" action:@selector(cycleV2Mode)],
         [self button:@"强制本地构图引擎（开/关）" action:@selector(toggleLocalEngine)],
         [self button:@"切换响应变体" action:@selector(cycleVariant)],
         [self button:@"切换配置响应变体" action:@selector(cycleCfgVariant)],
@@ -1989,6 +2012,15 @@ static void dk_localTick(int n) {
     NSArray *n = @[@"A 裸对象", @"B 包 data", @"C 包 code+data", @"D 包 config"];
     dk_log(@"配置响应变体 → %ld", (long)v);
     self.status.text = [NSString stringWithFormat:@"配置变体：%@", n[v]];
+    self.status.textColor = [UIColor systemOrangeColor];
+}
+
+- (void)cycleV2Mode {
+    NSInteger v = ([[NSUserDefaults standardUserDefaults] integerForKey:@"dk_v2mode"] + 1) % 2;
+    [[NSUserDefaults standardUserDefaults] setInteger:v forKey:@"dk_v2mode"];
+    dk_log(@"v2 响应模式 → %ld", (long)v);
+    self.status.text = v == 0 ? @"v2 模式：426 + secure_client_required"
+                              : @"v2 模式：200 + 空 JSON {}";
     self.status.textColor = [UIColor systemOrangeColor];
 }
 
