@@ -41,6 +41,10 @@ static int gLogFd = -1;
 static volatile int gStep = 0;   // 0=boot 1=注册protocol 2=getter hook 3=factory hook 4=web hook 10=init完 20=主循环活着 30=启动成功
 
 static NSString *dk_logPath(void) {
+    @try {
+        NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+        if (docs.length) return [docs stringByAppendingPathComponent:@"doka-tweak.log"];
+    } @catch (__unused NSException *e) { }
     return [NSTemporaryDirectory() stringByAppendingPathComponent:@"doka-tweak.log"];
 }
 static NSString *dk_markerPath(void) {
@@ -708,377 +712,102 @@ static void dk_installNetHooks(void) {
 @end
 
 static char kEntryKey;
+static UIButton *gPill = nil;
+static BOOL gGestureInstalled = NO;
+static NSString *const KPillHidden = @"dk_pill_hidden";
 
-static void dk_attachPill(UIViewController *vc) {
-    if (!vc.isViewLoaded) return;
-    if (objc_getAssociatedObject(vc, &kEntryKey)) return;
-    objc_setAssociatedObject(vc, &kEntryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    @try {
-        UIView *v = vc.view;
-        if (!v) return;
-        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-        [b setTitle:@"AI 模型设置" forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
-        b.backgroundColor = [UIColor tertiarySystemFillColor];
-        b.layer.cornerRadius = 15;
-        b.contentEdgeInsets = UIEdgeInsetsMake(7, 14, 7, 14);
-        [b sizeToFit];
-        CGRect r = b.frame;
-        r.origin.x = v.bounds.size.width - r.size.width - 14;
-        r.origin.y = v.safeAreaInsets.top + 8;
-        b.frame = r;
-        b.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
-        [b addTarget:[DokaProxy shared] action:@selector(openSettings)
-            forControlEvents:UIControlEventTouchUpInside];
-        [v addSubview:b];
-        [v bringSubviewToFront:b];
-        dk_log(@"我的页入口已挂载: %@", NSStringFromClass([vc class]));
-    } @catch (NSException *ex) {
-        dk_log(@"挂入口异常 %@", ex.reason);
-    }
+static BOOL pillHidden(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:KPillHidden];
 }
 
-static UIViewController *dk_findMine(UIViewController *top) {
-    if (!top) return nil;
+static UIWindow *dk_keyWindow(void) {
+    UIWindow *fallback = nil;
     @try {
-        if ([NSStringFromClass([top class]) containsString:@"MineView"]) return top;
-        if (top.presentedViewController) {
-            UIViewController *r = dk_findMine(top.presentedViewController);
-            if (r) return r;
-        }
-        for (UIViewController *c in top.childViewControllers) {
-            UIViewController *r = dk_findMine(c);
-            if (r) return r;
-        }
-    } @catch (__unused NSException *e) { }
-    return nil;
-}
-
-static void dk_pollMine(int ticks) {
-    @try {
-        if (gStep < 20) gStep = 20;
         for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
             if (![s isKindOfClass:[UIWindowScene class]]) continue;
             for (UIWindow *w in ((UIWindowScene *)s).windows) {
-                UIViewController *mine = dk_findMine(w.rootViewController);
-                if (mine) { dk_attachPill(mine); return; }
+                if (!fallback) fallback = w;
+                if (w.isKeyWindow) return w;
             }
         }
     } @catch (__unused NSException *e) { }
-    if (ticks < 200) {  // 最多 5 分钟，之后停
+    return fallback;
+}
+
+static void dk_installPill(void) {
+    UIWindow *w = dk_keyWindow();
+    if (!w) return;
+
+    if (!gGestureInstalled) {
+        UITapGestureRecognizer *g = [[UITapGestureRecognizer alloc]
+            initWithTarget:[DokaProxy shared] action:@selector(onThreeFingerTap:)];
+        g.numberOfTapsRequired = 3;
+        g.numberOfTouchesRequired = 3;
+        g.cancelsTouchesInView = NO;
+        [w addGestureRecognizer:g];
+        gGestureInstalled = YES;
+        dk_log(@"三指三击手势已安装");
+    }
+
+    if (!gPill) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        [b setTitle:@"AI" forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+        b.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
+        [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        b.layer.cornerRadius = 20;
+        b.frame = CGRectMake(w.bounds.size.width - 58, 64, 42, 42);
+        b.alpha = 0.8;
+        [b addTarget:[DokaProxy shared] action:@selector(openSettings)
+            forControlEvents:UIControlEventTouchUpInside];
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+            initWithTarget:[DokaProxy shared] action:@selector(onPanPill:)];
+        [b addGestureRecognizer:pan];
+        gPill = b;
+    }
+    gPill.hidden = pillHidden();
+    if (gPill.superview != w) {
+        [w addSubview:gPill];
+        dk_log(@"悬浮入口已挂载到窗口");
+    }
+    [w bringSubviewToFront:gPill];
+}
+
+static void dk_pollUI(int ticks) {
+    @try {
+        if (gStep < 20) gStep = 20;
+        dk_installPill();
+    } @catch (__unused NSException *e) { }
+    if (ticks < 2400) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ dk_pollMine(ticks + 1); });
+                       dispatch_get_main_queue(), ^{ dk_pollUI(ticks + 1); });
     }
 }
-
-
-
-// ================= 模型列表抽屉 =================
-@interface DokaModelSheet : UIViewController <UITableViewDataSource, UITableViewDelegate>
-@property (nonatomic, strong) NSArray<NSString *> *models;
-@property (nonatomic, copy) void (^onPick)(NSString *);
-@property (nonatomic, strong) UITableView *table;
-@property (nonatomic, strong) UIActivityIndicatorView *spin;
-@end
-
-@implementation DokaModelSheet
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.view.backgroundColor = [UIColor systemBackgroundColor];
-    UILabel *title = [[UILabel alloc] init];
-    title.text = @"选择模型";
-    title.font = [UIFont boldSystemFontOfSize:17];
-    title.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:title];
-
-    UIButton *refresh = [UIButton buttonWithType:UIButtonTypeSystem];
-    [refresh setTitle:@"刷新" forState:UIControlStateNormal];
-    refresh.translatesAutoresizingMaskIntoConstraints = NO;
-    [refresh addTarget:self action:@selector(reload) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:refresh];
-
-    self.table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
-    self.table.dataSource = self;
-    self.table.delegate = self;
-    self.table.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:self.table];
-
-    self.spin = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-    self.spin.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:self.spin];
-
-    UILayoutGuide *g = self.view.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [title.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:16],
-        [title.topAnchor constraintEqualToAnchor:g.topAnchor constant:16],
-        [refresh.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-16],
-        [refresh.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
-        [self.table.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:12],
-        [self.table.leadingAnchor constraintEqualToAnchor:g.leadingAnchor],
-        [self.table.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
-        [self.table.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
-        [self.spin.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [self.spin.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
-    ]];
-    if (!self.models.count) [self reload];
-}
-
-- (void)reload {
-    [self.spin startAnimating];
-    NSString *base = cfg(KBase), *key = cfg(KKey);
-    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:
-        [NSURL URLWithString:[base stringByAppendingString:@"/models"]]];
-    [r setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
-    r.timeoutInterval = 20;
-    void (^done)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *resp, NSError *e) {
-        NSMutableArray *ids = [NSMutableArray array];
-        if (d) {
-            id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-            id list = obj[@"data"] ?: obj[@"models"] ?: obj;
-            if ([list isKindOfClass:[NSArray class]]) {
-                for (id m in list) {
-                    NSString *s = [m isKindOfClass:[NSString class]] ? m : (m[@"id"] ?: m[@"name"]);
-                    if ([s isKindOfClass:[NSString class]] && s.length) [ids addObject:s];
-                }
-            }
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self.spin stopAnimating];
-            self.models = ids;
-            [self.table reloadData];
-            if (!ids.count) {
-                UIAlertController *a = [UIAlertController alertControllerWithTitle:@"获取失败"
-                    message:(e ? e.localizedDescription : @"检查接口地址 / Key，或手动填写模型名")
-                    preferredStyle:UIAlertControllerStyleAlert];
-                [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-                [self presentViewController:a animated:YES completion:nil];
-            }
-        });
-    };
-    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:done] resume];
-}
-
-- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return self.models.count; }
-- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
-    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"m"];
-    c.textLabel.text = self.models[ip.row];
-    c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    return c;
-}
-- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
-    if (self.onPick) self.onPick(self.models[ip.row]);
-    [self dismissViewControllerAnimated:YES completion:nil];
-}
-@end
-
-// ================= 设置页 =================
-@interface DokaSettingsVC : UIViewController <UITextFieldDelegate>
-@property (nonatomic, strong) UITextField *base, *key, *model;
-@property (nonatomic, strong) UITextView *prompt;
-@property (nonatomic, strong) UILabel *status;
-@property (nonatomic, strong) UISwitch *netSwitch;
-@property (nonatomic, strong) UILabel *netLabel;
-@end
-
-@implementation DokaSettingsVC
-
-- (UITextField *)field:(NSString *)ph secure:(BOOL)secure {
-    UITextField *f = [[UITextField alloc] init];
-    f.placeholder = ph;
-    f.borderStyle = UITextBorderStyleRoundedRect;
-    f.secureTextEntry = secure;
-    f.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    f.autocorrectionType = UITextAutocorrectionTypeNo;
-    f.font = [UIFont systemFontOfSize:14];
-    f.translatesAutoresizingMaskIntoConstraints = NO;
-    f.delegate = self;
-    return f;
-}
-- (UILabel *)label:(NSString *)t {
-    UILabel *l = [[UILabel alloc] init];
-    l.text = t;
-    l.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-    l.textColor = [UIColor secondaryLabelColor];
-    l.numberOfLines = 0;
-    l.translatesAutoresizingMaskIntoConstraints = NO;
-    return l;
-}
-- (UIButton *)button:(NSString *)t action:(SEL)a {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    [b setTitle:t forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
-    b.backgroundColor = [UIColor secondarySystemBackgroundColor];
-    b.layer.cornerRadius = 10;
-    b.translatesAutoresizingMaskIntoConstraints = NO;
-    [b addTarget:self action:a forControlEvents:UIControlEventTouchUpInside];
-    [b.heightAnchor constraintEqualToConstant:44].active = YES;
-    return b;
-}
-
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"AI 模型设置";
-    self.view.backgroundColor = [UIColor systemBackgroundColor];
-
-    self.base = [self field:@"https://api.example.com/v1" secure:NO];
-    self.base.text = cfg(KBase);
-    self.key = [self field:@"sk-..." secure:YES];
-    self.key.text = cfg(KKey);
-    self.model = [self field:@"模型名" secure:NO];
-    self.model.text = cfg(KModel);
-    UIButton *pick = [self button:@"选" action:@selector(pickModel)];
-    [pick.widthAnchor constraintEqualToConstant:44].active = YES;
-    self.model.rightView = pick;
-    self.model.rightViewMode = UITextFieldViewModeAlways;
-
-    self.prompt = [[UITextView alloc] init];
-    self.prompt.font = [UIFont systemFontOfSize:12];
-    self.prompt.layer.borderColor = [UIColor separatorColor].CGColor;
-    self.prompt.layer.borderWidth = 1;
-    self.prompt.layer.cornerRadius = 8;
-    self.prompt.text = cfg(KPrompt).length ? cfg(KPrompt) : kDefaultPrompt;
-    self.prompt.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.prompt.heightAnchor constraintEqualToConstant:180].active = YES;
-
-    // 拦截开关行
-    self.netSwitch = [[UISwitch alloc] init];
-    [self.netSwitch setOn:netHookEnabled() animated:NO];
-    [self.netSwitch addTarget:self action:@selector(netSwitchChanged:)
-               forControlEvents:UIControlEventValueChanged];
-    self.netLabel = [self label:@"拦截增强（改完后彻底重启 App 生效）"];
-
-    self.status = [self label:@"未测试"];
-
-    UIScrollView *sv = [[UIScrollView alloc] init];
-    sv.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:sv];
-
-    UIView *netSpacer = [[UIView alloc] init];
-    UIStackView *netRow = [[UIStackView alloc]
-        initWithArrangedSubviews:@[self.netLabel, netSpacer, self.netSwitch]];
-    netRow.axis = UILayoutConstraintAxisHorizontal;
-    netRow.spacing = 8;
-    netRow.translatesAutoresizingMaskIntoConstraints = NO;
-
-    UIStackView *st = [[UIStackView alloc] initWithArrangedSubviews:@[
-        [self label:@"接口地址（OpenAI 兼容，含 /v1）"], self.base,
-        [self label:@"API Key"], self.key,
-        [self label:@"模型（点右侧「选」拉取列表）"], self.model,
-        [self label:@"系统提示词（按 Bob 契约输出 JSON）"], self.prompt,
-        [self button:@"恢复默认提示词" action:@selector(resetPrompt)],
-        [self button:@"测试连接" action:@selector(test)],
-        [self button:@"保存" action:@selector(save)],
-        [self label:@"拦截增强：拦截 App 自己的构图请求并转发给你的模型。"
-                   "关闭时 App 行为同原版（构图会报域名错误）。"], netRow,
-        [self button:@"查看拦截日志" action:@selector(showLog)],
-        self.status]];
-    st.axis = UILayoutConstraintAxisVertical;
-    st.spacing = 10;
-    st.translatesAutoresizingMaskIntoConstraints = NO;
-    [sv addSubview:st];
-
-    UILayoutGuide *g = self.view.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [sv.leadingAnchor constraintEqualToAnchor:g.leadingAnchor],
-        [sv.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
-        [sv.topAnchor constraintEqualToAnchor:g.topAnchor],
-        [sv.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
-        [st.leadingAnchor constraintEqualToAnchor:sv.leadingAnchor constant:16],
-        [st.trailingAnchor constraintEqualToAnchor:sv.trailingAnchor constant:-16],
-        [st.topAnchor constraintEqualToAnchor:sv.topAnchor constant:16],
-        [st.bottomAnchor constraintEqualToAnchor:sv.bottomAnchor constant:-24],
-        [st.widthAnchor constraintEqualToAnchor:sv.widthAnchor constant:-32],
-    ]];
-
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(close)];
-}
-
-- (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
-
-- (void)netSwitchChanged:(UISwitch *)s {
-    [[NSUserDefaults standardUserDefaults] setBool:s.on forKey:KNetHook];
-    dk_log(@"拦截开关 → %@", s.on ? @"开" : @"关");
-    self.status.text = s.on ? @"已开启，彻底关闭 App（上划划掉）再打开生效"
-                            : @"已关闭，彻底重启 App 生效";
-    self.status.textColor = [UIColor systemOrangeColor];
-}
-
-- (void)save {
-    setCfg(KBase, [self.base.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]);
-    setCfg(KKey, self.key.text);
-    setCfg(KModel, self.model.text);
-    setCfg(KPrompt, self.prompt.text);
-    self.status.text = @"已保存";
-    self.status.textColor = [UIColor systemGreenColor];
-}
-
-- (void)resetPrompt {
-    self.prompt.text = kDefaultPrompt;
-    setCfg(KPrompt, kDefaultPrompt);
-    self.status.text = @"已恢复默认提示词";
-    self.status.textColor = [UIColor systemGreenColor];
-}
-
-- (void)showLog {
-    NSString *s = [NSString stringWithContentsOfFile:dk_logPath()
-                                            encoding:NSUTF8StringEncoding error:nil];
-    if (!s.length) s = @"（还没有日志）";
-    if (s.length > 2400) s = [s substringFromIndex:s.length - 2400];
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"拦截日志（末尾）"
-        message:s preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:a animated:YES completion:nil];
-}
-
-- (void)pickModel {
-    DokaModelSheet *s = [[DokaModelSheet alloc] init];
-    s.onPick = ^(NSString *m) { self.model.text = m; };
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:s];
-    nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    [self presentViewController:nav animated:YES completion:nil];
-}
-
-- (void)test {
-    [self save];
-    self.status.text = @"测试中…";
-    self.status.textColor = [UIColor secondaryLabelColor];
-    NSString *base = cfg(KBase), *key = cfg(KKey), *model = cfg(KModel);
-    NSDictionary *payload = @{@"model": model,
-        @"messages": @[@{@"role": @"user", @"content": @"回复 OK"}],
-        @"max_tokens": @8};
-    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:
-        [NSURL URLWithString:[base stringByAppendingString:@"/chat/completions"]]];
-    r.HTTPMethod = @"POST";
-    r.timeoutInterval = 30;
-    [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    [r setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
-    r.HTTPBody = jsonData(payload);
-    NSDate *t0 = [NSDate date];
-    void (^done)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *resp, NSError *e) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSTimeInterval ms = [[NSDate date] timeIntervalSinceDate:t0] * 1000;
-            if (e) {
-                self.status.text = [NSString stringWithFormat:@"失败：%@", e.localizedDescription];
-                self.status.textColor = [UIColor systemRedColor];
-            } else {
-                id o = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-                NSString *c = o[@"choices"][0][@"message"][@"content"] ?: @"(空)";
-                self.status.text = [NSString stringWithFormat:@"成功 %.0fms：%@", ms, c];
-                self.status.textColor = [UIColor systemGreenColor];
-            }
-        });
-    };
-    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:done] resume];
-}
-
-- (BOOL)textFieldShouldReturn:(UITextField *)f { [f resignFirstResponder]; return YES; }
-@end
 
 @implementation DokaProxy
 + (instancetype)shared {
     static DokaProxy *p; static dispatch_once_t o;
     dispatch_once(&o, ^{ p = [DokaProxy new]; }); return p;
+}
+
+- (void)onThreeFingerTap:(UIGestureRecognizer *)g {
+    dk_log(@"三指三击 → 打开设置");
+    [self openSettings];
+}
+
+- (void)onPanPill:(UIPanGestureRecognizer *)g {
+    @try {
+        UIView *b = g.view;
+        UIView *sup = b.superview;
+        if (!sup) return;
+        CGPoint t = [g translationInView:sup];
+        CGPoint c = CGPointMake(b.center.x + t.x, b.center.y + t.y);
+        CGFloat hw = b.bounds.size.width / 2, hh = b.bounds.size.height / 2;
+        c.x = MAX(hw + 4, MIN(sup.bounds.size.width - hw - 4, c.x));
+        c.y = MAX(hh + sup.safeAreaInsets.top, MIN(sup.bounds.size.height - hh - 40, c.y));
+        b.center = c;
+        [g setTranslation:CGPointZero inView:sup];
+    } @catch (__unused NSException *e) { }
 }
 - (void)openSettings {
     @try {
@@ -1146,7 +875,7 @@ static void doka_init(void) {
         dk_log(@"初始化完成，等主线程");
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ dk_pollMine(0); });
+                       dispatch_get_main_queue(), ^{ dk_pollUI(0); });
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
