@@ -21,6 +21,8 @@
 @class DokaSettingsVC;
 
 static void dk_log(NSString *fmt, ...);
+static void dk_alertMissing(NSString *missing);
+static UIViewController *dk_topVC(void);
 
 // 用来把 DCAppAttestService.isSupported 换回 NO，逼客户端走 legacy 凭证通道
 @interface DokaFakeAttest : NSObject
