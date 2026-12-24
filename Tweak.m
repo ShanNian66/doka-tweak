@@ -544,7 +544,7 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
            (unsigned long)img.length, base.length ? @"set" : @"EMPTY",
            model.length ? model : @"EMPTY");
 
-    NSMutableDictionary *envelope = [@{
+    __block NSMutableDictionary *envelope = [@{
         @"protocolVersion": reqProto.length ? reqProto : @"bob-2",
         @"requestID": requestID,
         @"algorithmVersion": @"2.2.36",
@@ -754,7 +754,7 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
                             }
                         }
                         envelope = merged;
-                        dk_log(@"compose: 已用 doka_resp.json 覆盖响应（%lu 键）", (unsigned long)ov.count);
+                        dk_log(@"compose: 已用 doka_resp.json 覆盖响应（%lu 键）", (unsigned long)[(NSDictionary *)ov count]);
                     }
                 }
             } @catch (NSException *ex) { dk_log(@"resp override 异常 %@", ex.reason); }
