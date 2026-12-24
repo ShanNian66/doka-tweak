@@ -30,6 +30,18 @@ static void dk_log(NSString *fmt, ...);
 + (BOOL)isSupported { return NO; }
 @end
 
+// 屏蔽 StoreKit，避免重签包触发系统 Apple ID 登录弹窗
+@interface DokaFakeStoreKit : NSObject
++ (BOOL)canMakePayments;
+- (void)addPayment:(id)p;
+- (void)restoreCompletedTransactions;
+@end
+@implementation DokaFakeStoreKit
++ (BOOL)canMakePayments { dk_log(@"StoreKit.canMakePayments -> NO"); return NO; }
+- (void)addPayment:(id)p { dk_log(@"StoreKit.addPayment 已拦截"); }
+- (void)restoreCompletedTransactions { dk_log(@"StoreKit.restore 已拦截"); }
+@end
+
 // ---- Attest 观测：记录客户端是否仍在尝试走 Attest ----
 @interface DCAppAttestService : NSObject
 + (BOOL)isSupported;
@@ -401,6 +413,29 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
         [s close];
         f = parseMultipart(buf, req.allHTTPHeaderFields[@"Content-Type"]);
     }
+    // v2 端点可能用 JSON + base64，而不是 multipart
+    if (!f || !f[@"__image"]) {
+        NSData *body = req.HTTPBody;
+        id j = body.length ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
+        if ([j isKindOfClass:[NSDictionary class]]) {
+            NSMutableDictionary *m = [j mutableCopy];
+            id b64 = m[@"sourceImageBase64"] ?: m[@"image_base64"] ?: m[@"image"]
+                     ?: m[@"source_image_base64"] ?: m[@"photo"];
+            if ([b64 isKindOfClass:[NSString class]] && [b64 length]) {
+                NSString *t = b64;
+                NSRange r = [t rangeOfString:@"base64,"];
+                if (r.location != NSNotFound) t = [t substringFromIndex:r.location + r.length];
+                NSData *d = [[NSData alloc] initWithBase64EncodedString:t
+                                    options:NSDataBase64DecodingIgnoreUnknownCharacters];
+                if (d.length) m[@"__image"] = d;
+            }
+            dk_log(@"compose: JSON 体 keys=%@ img=%luB",
+                   [[m allKeys] componentsJoinedByString:@","],
+                   (unsigned long)[m[@"__image"] length]);
+            f = m;
+        }
+    }
+
     NSData *img = f[@"__image"];
     NSString *base = cfg(KBase), *key = cfg(KKey), *model = cfg(KModel);
     NSString *requestID = f[@"request_id"] ?: [[NSUUID UUID] UUIDString];
@@ -697,18 +732,27 @@ static id stubFor(NSString *path) {
             cb(img, resp200(req, @"image/jpeg"), nil);
             return;
         }
-        if ([path containsString:@"/ai_camera/ai_photo/v1"]) {
+        if ([path containsString:@"/ai_camera/"]) {
+            if ([path containsString:@"/bob/v1/rank"]) {
+                send(req, @{@"ranking": @[], @"best": @""}, cb);
+                return;
+            }
+            if ([path containsString:@"/ai_photo/v2/tasks"]) {
+                send(req, @{@"task_id": [[NSUUID UUID] UUIDString], @"status": @"succeeded",
+                            @"progress": @1.0, @"images": @[], @"image_url": @"",
+                            @"result_url": @"", @"balance": @9999}, cb);
+                return;
+            }
+            if ([path containsString:@"/persona/"]) {
+                send(req, @{@"code": @0, @"status": @"ok"}, cb);
+                return;
+            }
+            // 其余 ai_camera/* 一律当构图处理，并把原始请求打出来
+            dk_log(@"=== COMPOSE REQ url=%@", req.URL.absoluteString);
+            dk_log(@"    headers=%@", req.allHTTPHeaderFields);
+            dk_log(@"    bodyLen=%lu ct=%@", (unsigned long)req.HTTPBody.length,
+                   req.allHTTPHeaderFields[@"Content-Type"]);
             dispatch_async(dispatch_get_global_queue(0, 0), ^{ handleCompose(req, cb); });
-            return;
-        }
-        if ([path containsString:@"/ai_camera/bob/v1/rank"]) {
-            send(req, @{@"ranking": @[], @"best": @""}, cb);
-            return;
-        }
-        if ([path containsString:@"/ai_camera/ai_photo/v2/tasks"]) {
-            send(req, @{@"task_id": [[NSUUID UUID] UUIDString], @"status": @"succeeded",
-                        @"progress": @1.0, @"images": @[], @"image_url": @"",
-                        @"result_url": @"", @"balance": @9999}, cb);
             return;
         }
         send(req, stubFor(path), cb);
@@ -861,6 +905,26 @@ static void dk_installNetHooks(void) {
             dk_log(@"DCAppAttestService 类不存在");
         }
     } @catch (NSException *ex) { dk_log(@"attest swz 异常 %@", ex.reason); }
+
+    // step 6: 静音 StoreKit
+    gStep = 6;
+    @try {
+        Class sk = objc_getClass("SKPaymentQueue");
+        Class fs = objc_getClass("DokaFakeStoreKit");
+        if (sk && fs) {
+            Method a = class_getClassMethod(sk, @selector(canMakePayments));
+            Method b = class_getClassMethod(fs, @selector(canMakePayments));
+            if (a && b) { method_exchangeImplementations(a, b); dk_log(@"swz 静音 canMakePayments"); }
+            Method c = class_getInstanceMethod(sk, @selector(addPayment:));
+            Method d = class_getInstanceMethod(fs, @selector(addPayment:));
+            if (c && d) { method_exchangeImplementations(c, d); dk_log(@"swz 静音 addPayment"); }
+            Method e = class_getInstanceMethod(sk, @selector(restoreCompletedTransactions));
+            Method g = class_getInstanceMethod(fs, @selector(restoreCompletedTransactions));
+            if (e && g) { method_exchangeImplementations(e, g); dk_log(@"swz 静音 restore"); }
+        } else {
+            dk_log(@"SKPaymentQueue 未找到");
+        }
+    } @catch (NSException *ex) { dk_log(@"storekit 异常 %@", ex.reason); }
 
     // step 4: WKWebView（协议页本地渲染）
     gStep = 4;
