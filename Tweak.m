@@ -472,8 +472,6 @@ static void dk_migratePrompt(void) {
 // ================= 参考图 =================
 static NSData *gRefImage = nil;
 static NSInteger gShotW = 0, gShotH = 0;
-static NSTimeInterval gLastCall = 0;
-static NSDictionary *gLastResp = nil;
 static NSString *const kRefPath = @"/__doka_ref.jpg";
 static void setRefImage(NSData *d) {
     @synchronized ([NSData class]) { gRefImage = d; }
@@ -586,16 +584,6 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
     envelope[@"referenceURL"] = [@"https://www.dokacdn.com" stringByAppendingString:kRefPath];
     envelope[@"mirroredReferenceURL"] = [@"https://www.dokacdn.com" stringByAppendingString:kRefPath];
 
-    // 节流：App 会连续几秒发一帧，全部打 API 会被限流
-    NSTimeInterval nowTs = [[NSDate date] timeIntervalSince1970];
-    if (gLastResp && (nowTs - gLastCall) < 2.5) {
-        dk_log(@"compose: 节流复用（距上次 %.1fs）", nowTs - gLastCall);
-        NSMutableDictionary *m = [gLastResp mutableCopy];
-        m[@"requestID"] = requestID;
-        send(req, m, cb);
-        return;
-    }
-
     NSString *times = f[@"compose_times"] ?: @"3";
     NSString *shot  = f[@"shot_type"] ?: @"auto";
     NSString *dist  = f[@"measured_subject_distance_m"] ?: @"";
@@ -630,7 +618,10 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
     void (^done)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *resp, NSError *e) {
         @try {
             if (!d || e) {
-                dk_log(@"compose: 上游失败 %@", e.localizedDescription);
+                dk_log(@"compose: ✗ 网络失败 %@", e.localizedDescription);
+                dk_alertText(@"AI 接口连不上",
+                             [NSString stringWithFormat:@"%@\n\n请检查网络和接口地址。",
+                              e.localizedDescription ?: @"未知错误"]);
                 send(req, envelope, cb); return;
             }
             NSString *txt = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
@@ -643,6 +634,28 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
             NSString *content = nil;
             if ([outer isKindOfClass:[NSDictionary class]] && outer[@"choices"])
                 content = outer[@"choices"][0][@"message"][@"content"];
+
+            // 上游异常：直接报出具体原因，不做任何复用
+            if (![content isKindOfClass:[NSString class]] || !content.length) {
+                NSString *detail = @"";
+                if ([outer isKindOfClass:[NSDictionary class]] && outer[@"error"]) {
+                    id er = outer[@"error"];
+                    if ([er isKindOfClass:[NSDictionary class]])
+                        detail = [NSString stringWithFormat:@"%@ (code %@)",
+                                  er[@"message"] ?: @"", er[@"code"] ?: @""];
+                    else
+                        detail = [er description];
+                } else {
+                    detail = txt.length ? (txt.length > 240 ? [txt substringToIndex:240] : txt)
+                                        : @"响应为空";
+                }
+                dk_log(@"compose: ✗ 上游异常 HTTP %ld → %@", (long)st, detail);
+                dk_alertText(@"AI 接口报错",
+                             [NSString stringWithFormat:@"HTTP %ld\n%@\n\n请检查设置页里的接口地址和密钥。",
+                              (long)st, detail]);
+                send(req, envelope, cb);
+                return;
+            }
             NSString *json = content.length ? content : txt;
             if ([json containsString:@"```"]) {
                 NSMutableString *s = [NSMutableString string];
@@ -718,8 +731,6 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
             NSString *dstr = [[NSString alloc] initWithData:dbg encoding:NSUTF8StringEncoding];
             if (dstr.length > 900) dstr = [dstr substringToIndex:900];
             dk_log(@"compose: 响应体 >>> %@", dstr);
-            gLastCall = [[NSDate date] timeIntervalSince1970];
-            gLastResp = [envelope copy];
             dk_log(@"compose: ✓ decision=%@ plans=%lu（模型自报 decision=%@，plans=%lu）",
                    decision, (unsigned long)out.count,
                    o[@"decision"] ?: @"无", (unsigned long)plans.count);
@@ -1161,6 +1172,20 @@ static UIViewController *dk_topVC(void) {
 }
 
 // 配置不全时明确告诉用户缺什么（而不是静默返回 no_person）
+static void dk_alertText(NSString *title, NSString *msg) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            UIViewController *vc = dk_topVC();
+            if (!vc || [vc isKindOfClass:[UIAlertController class]]) return;
+            UIAlertController *a = [UIAlertController alertControllerWithTitle:title
+                message:msg preferredStyle:UIAlertControllerStyleAlert];
+            [a addAction:[UIAlertAction actionWithTitle:@"好"
+                                                  style:UIAlertActionStyleCancel handler:nil]];
+            [vc presentViewController:a animated:YES completion:nil];
+        } @catch (__unused NSException *e) { }
+    });
+}
+
 static void dk_alertMissing(NSString *missing) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
