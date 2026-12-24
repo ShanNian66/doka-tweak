@@ -259,9 +259,19 @@ static NSData *jsonData(id o) {
     return [NSJSONSerialization dataWithJSONObject:o options:0 error:nil];
 }
 static NSHTTPURLResponse *resp200(NSURLRequest *req, NSString *ctype) {
+    NSMutableDictionary *h = [NSMutableDictionary dictionary];
+    h[@"Content-Type"] = ctype ?: @"application/json; charset=utf-8";
+    // 客户端可能从响应头读免费构图配额；缺失可能被判为次数耗尽
+    NSString *path = req.URL.path ?: @"";
+    if ([path containsString:@"/ai_camera/"]) {
+        h[@"X-Doka-Free-Compose-Remaining"] = @"9999";
+        h[@"X-Doka-Free-Compose-Ledger"] = @"local";
+        h[@"X-Doka-Free-Compose-Reset-At"] = @"0";
+        h[@"X-Doka-AI-Security-Mode"] = @"compatibility_nonblocking";
+    }
     return [[NSHTTPURLResponse alloc] initWithURL:req.URL statusCode:200
                                       HTTPVersion:@"HTTP/1.1"
-                                     headerFields:@{@"Content-Type": ctype ?: @"application/json; charset=utf-8"}];
+                                     headerFields:h];
 }
 static void send(NSURLRequest *req, id obj, void (^cb)(NSData *, NSURLResponse *, NSError *)) {
     NSData *d = jsonData(obj) ?: [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
@@ -326,9 +336,9 @@ static NSDictionary *parseMultipart(NSData *body, NSString *ctype) {
 
 // ================= 契约枚举 =================
 static NSArray *kShotSizes(void) { return @[@"closeUp", @"nineTenths", @"sevenTenths", @"halfBody", @"fullBody"]; }
-static NSArray *kPlacements(void){ return @[@"left", @"center", @"right"]; }
-static NSArray *kPoses(void)     { return @[@"standing", @"seated", @"squatting", @"unknown"]; }
-static NSArray *kAnchors(void)   { return @[@"eyes", @"shoulders", @"chest", @"waist", @"knees", @"unknown"]; }
+static NSArray *kPlacements(void){ return @[@"center", @"subjectLeft", @"subjectRight"]; }
+static NSArray *kPoses(void)     { return @[@"standing", @"seated"]; }   // BobPose 只有两个 case
+static NSArray *kAnchors(void)   { return @[@"anchorRadial", @"anchorOpticalAxis", @"torsoRadialApproximation", @"anthropometricApproximation", @"unknown"]; }
 
 static double distanceForShot(NSString *s) {
     if ([s isEqualToString:@"closeUp"])     return 1.0;
@@ -368,53 +378,47 @@ static NSDictionary *normRect(id r) {
     w = MAX(0.05, MIN(1.0 - x, w)); h = MAX(0.05, MIN(1.0 - y, h));
     return @{@"x": @(x), @"y": @(y), @"width": @(w), @"height": @(h)};
 }
+// 按实测 schema 构造 RomyServerGuidePlan：9 必填 + 2 可选
 static NSDictionary *normalizePlan(id p, NSInteger idx, NSString *dist, NSString *zoom) {
     NSMutableDictionary *o = [NSMutableDictionary dictionary];
     if (![p isKindOfClass:[NSDictionary class]]) p = @{};
 
     NSString *planID = [p[@"planID"] isKindOfClass:[NSString class]] ? p[@"planID"]
-                      : [NSString stringWithFormat:@"p%ld", (long)idx + 1];
+                      : [NSString stringWithFormat:@"p%ld", (long)idx];
+    // BobPlacement: center / subjectLeft / subjectRight
+    NSString *rawPlace = [p[@"placement"] isKindOfClass:[NSString class]] ? p[@"placement"] : @"center";
+    NSString *place = @"center";
+    if ([rawPlace caseInsensitiveCompare:@"left"] == NSOrderedSame ||
+        [rawPlace caseInsensitiveCompare:@"subjectLeft"] == NSOrderedSame)        place = @"subjectLeft";
+    else if ([rawPlace caseInsensitiveCompare:@"right"] == NSOrderedSame ||
+             [rawPlace caseInsensitiveCompare:@"subjectRight"] == NSOrderedSame)  place = @"subjectRight";
+    // BobPose: 只有 standing / seated
+    NSString *rawPose = [p[@"pose"] isKindOfClass:[NSString class]] ? p[@"pose"] : @"standing";
+    NSString *pose = ([rawPose caseInsensitiveCompare:@"seated"] == NSOrderedSame) ? @"seated" : @"standing";
+
     NSString *shot   = pickEnum(p[@"shotSize"] ?: p[@"shot_size"], kShotSizes(), @"halfBody");
-    NSString *place  = pickEnum(p[@"placement"], kPlacements(), @"center");
-    NSString *pose   = pickEnum(p[@"pose"], kPoses(), @"standing");
-    NSString *anchor = pickEnum(p[@"cameraHeightAnchor"] ?: p[@"camera_height_anchor"], kAnchors(), @"unknown");
+    NSString *anchor = pickEnum(p[@"cameraHeightAnchor"] ?: p[@"camera_height_anchor"], kAnchors(), @"anchorRadial");
 
     double tz = [p[@"targetZoom"] doubleValue];
     if (tz <= 0) tz = [p[@"target_zoom"] doubleValue];
     if (tz <= 0) tz = 2.0;
     tz = MAX(0.5, MIN(10.0, tz));
 
-    NSString *reason = [p[@"reason"] isKindOfClass:[NSString class]] ? p[@"reason"]
-                     : ([p[@"composeReason"] isKindOfClass:[NSString class]] ? p[@"composeReason"] : @"");
-    if (!reason.length) reason = @"主体位置与留白更均衡";
-
-    NSString *za = pickEnum(p[@"zoom_action"], @[@"in", @"out", @"none"], nil);
-    if (!za) {
-        double cur = [zoom doubleValue]; if (cur <= 0) cur = 1.0;
-        za = (tz > cur * 1.05) ? @"in" : ((tz < cur * 0.95) ? @"out" : @"none");
-    }
-    double d = [p[@"target_distance_m"] doubleValue];
-    if (d <= 0) d = distanceForShot(shot);
+    NSDictionary *crop = normRect(p[@"cropRect"] ?: p[@"crop_rect"]);
 
     o[@"planID"] = planID;
-    o[@"displayRank"] = @(idx + 1);
-    o[@"recommendationRank"] = @(idx + 1);
-    NSDictionary *subj = normRect(p[@"subjectRect"] ?: p[@"subject_rect"] ?: p[@"cropRect"]);
-    o[@"cropRect"] = squareRect(normRect(p[@"cropRect"] ?: p[@"crop_rect"]), subj);
-    o[@"subjectRect"] = subj;
-    o[@"shotSize"] = shot;
-    o[@"placement"] = place;
-    o[@"pose"] = pose;
-    o[@"cameraHeightAnchor"] = anchor;
-    o[@"shotClassificationStatus"] = @"classified";
+    o[@"displayRank"] = @(idx);
+    o[@"cropRect"] = crop;
     o[@"targetZoom"] = @(tz);
-    o[@"target_distance_m"] = @(d);
-    o[@"zoom_action"] = za;
-    o[@"reason"] = reason;
-    o[@"composeReason"] = reason;
+    o[@"pose"] = pose;
+    o[@"shotSize"] = shot;                                  // 裸 String
+    o[@"shotClassificationStatus"] = @"classified";         // classified | indeterminate
+    o[@"placement"] = place;
+    o[@"cameraHeightAnchor"] = anchor;                      // 裸 String
+    NSString *reason = [p[@"reason"] isKindOfClass:[NSString class]] ? p[@"reason"]
+                     : ([p[@"composeReason"] isKindOfClass:[NSString class]] ? p[@"composeReason"] : nil);
+    if (reason.length) o[@"reason"] = reason;
     o[@"poseCues"] = @[];
-    o[@"filterID"] = [p[@"filterID"] isKindOfClass:[NSString class]] ? p[@"filterID"] : @"";
-    o[@"filterName"] = [p[@"filterName"] isKindOfClass:[NSString class]] ? p[@"filterName"] : @"";
     return o;
 }
 
@@ -426,17 +430,17 @@ static NSString *const kDefaultPrompt =
 "【输出规则】\n"
 "1. 只输出一个 JSON 对象，不要 Markdown 代码块，不要任何解释文字。\n"
 "2. 所有坐标归一化到 0-1，原点在左上角。\n"
-"3. cropRect 是建议取景框，必须满足 x>=0, y>=0, x+width<=1, y+height<=1。\n"
-"4. subjectRect 是主体包围框，规则同上。\n"
+"3. cropRect 是建议取景框（x/y/width/height 均为 0-1 的浮点），必须满足 x>=0, y>=0, x+width<=1, y+height<=1。\n"
+
 "5. 数值字段必须是数字，不加引号、不加单位。\n"
 "\n"
 "【枚举取值（只能用这些）】\n"
 "- shotSize: closeUp(头肩≈1.0m) / nineTenths(九分身≈1.6m) / sevenTenths(七分身≈1.8m) "
 "/ halfBody(半身≈2.2m) / fullBody(全身≈3.2m)\n"
-"- placement: left / center / right\n"
-"- pose: standing / seated / squatting / unknown\n"
-"- cameraHeightAnchor: eyes / shoulders / chest / waist / knees / unknown\n"
-"- zoom_action: in / out / none\n"
+"- placement: center / subjectLeft / subjectRight\n"
+"- pose: standing / seated（只有这两个）\n"
+"- cameraHeightAnchor: anchorRadial / anchorOpticalAxis / torsoRadialApproximation / anthropometricApproximation\n"
+
 "- decision: ok / no_person / need_subject_selection\n"
 "\n"
 "【判断依据】\n"
@@ -458,9 +462,9 @@ static NSString *const kDefaultPrompt =
 "【输出结构】\n"
 "{\"decision\":\"ok\",\"plans\":[{\"planID\":\"p1\",\"displayRank\":1,"
 "\"cropRect\":{\"x\":0.08,\"y\":0.04,\"width\":0.84,\"height\":0.92},"
-"\"subjectRect\":{\"x\":0.32,\"y\":0.18,\"width\":0.36,\"height\":0.62},"
+""
 "\"shotSize\":\"halfBody\",\"placement\":\"center\",\"pose\":\"standing\","
-"\"cameraHeightAnchor\":\"eyes\",\"targetZoom\":1.3,\"zoom_action\":\"in\","
+"\"cameraHeightAnchor\":\"anchorRadial\",\"targetZoom\":1.3,"
 "\"reason\":\"主体偏左，右移取景并推近到半身\"}]}";
 
 // 旧版提示词含保守的「身高不足画面 15%」判定，迁移到新版
@@ -478,6 +482,11 @@ static void dk_migratePrompt(void) {
 // ================= 参考图 =================
 static NSData *gRefImage = nil;
 static NSInteger gShotW = 0, gShotH = 0;
+
+// 客户端要求 64 位十六进制摘要
+static NSString *dk_digest(void) {
+    return [@"" stringByPaddingToLength:64 withString:@"0123456789abcdef" startingAtIndex:0];
+}
 static NSString *const kRefPath = @"/__doka_ref.jpg";
 static void setRefImage(NSData *d) {
     @synchronized ([NSData class]) { gRefImage = d; }
@@ -544,16 +553,24 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
            (unsigned long)img.length, base.length ? @"set" : @"EMPTY",
            model.length ? model : @"EMPTY");
 
+    // RomyServerPlanPayload：16 个 CodingKeys，protocolVersion 是 Int（不是字符串！）
     __block NSMutableDictionary *envelope = [@{
-        @"protocolVersion": reqProto.length ? reqProto : @"bob-2",
+        @"protocolVersion": @2,
         @"requestID": requestID,
         @"algorithmVersion": @"2.2.36",
         @"policyVersion": @"bob-core-p0-v17",
-        @"evaluationSource": @"cloud",
-        @"compositionMode": @"generalComposition",
+        @"sourceDigest": dk_digest(),
+        @"cameraStateDigest": dk_digest(),
+        @"installationID": @"local",
+        @"iat": @((long long)[[NSDate date] timeIntervalSince1970]),
+        @"exp": @((long long)[[NSDate date] timeIntervalSince1970] + 300),
+        @"evaluationSource": @"geometryEvaluation",
+        @"compositionMode": @"cloud",
+        @"observedPosture": @"standing",
         @"decision": @"no_person",
         @"plans": @[],
-        @"filterRecommendations": @[]
+        @"filterRecommendations": @[],
+        @"filterInputCandidateID": @""
     } mutableCopy];
 
     if (!base.length || !model.length || !img.length) {
@@ -705,34 +722,17 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
             envelope[@"decision"] = decision;
             envelope[@"plans"] = out;
 
-            // 补齐客户端 CodingKeys 里其余字段，避免解码失败
-            long long nowMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000);
-            envelope[@"sourceDigest"] = @"local";
-            envelope[@"cameraStateDigest"] = @"local";
-            envelope[@"installationID"] = @"local";
-            envelope[@"iat"] = @(nowMs);
-            envelope[@"exp"] = @(nowMs + 300000);
-            envelope[@"filterInputCandidateID"] = @"";
+            // 只更新 CodingKeys 里真实存在的字段（其余字段客户端会忽略）
+            long long nowSec = (long long)[[NSDate date] timeIntervalSince1970];
+            envelope[@"iat"] = @(nowSec);
+            envelope[@"exp"] = @(nowSec + 300);
             NSString *posture = @"standing";
             if (out.count) {
                 NSString *pp = ((NSDictionary *)out[0])[@"pose"];
                 if ([pp isKindOfClass:[NSString class]] && pp.length) posture = pp;
             }
             envelope[@"observedPosture"] = posture;
-            envelope[@"outlineURL"] = envelope[@"referenceURL"];
-            envelope[@"pixelWidth"] = @(gShotW);
-            envelope[@"pixelHeight"] = @(gShotH);
 
-            NSDictionary *sub = nil;
-            if (out.count) sub = ((NSDictionary *)out[0])[@"subjectRect"];
-            double sx = [sub[@"x"] doubleValue], sy = [sub[@"y"] doubleValue];
-            double sh = [sub[@"height"] doubleValue];
-            if (sh <= 0) sh = 0.6;
-            envelope[@"headX"] = @(sx + 0.5 * [sub[@"width"] doubleValue]);
-            envelope[@"headY"] = @(sy + 0.06);
-            envelope[@"headHeight"] = @(sh * 0.16);
-            envelope[@"bodyRegion"] = sub ?: @{@"x": @0.3, @"y": @0.1,
-                                               @"width": @0.4, @"height": @0.8};
             // 若 Documents/doka_resp.json 存在，用它的字段覆盖（便于在设备上试契约）
             @try {
                 NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
