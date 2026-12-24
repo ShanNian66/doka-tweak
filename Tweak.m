@@ -7,6 +7,7 @@
 #import <unistd.h>
 #import <string.h>
 #import <math.h>
+#import <mach-o/dyld.h>
 #import <stdlib.h>
 
 // ============================================================
@@ -1451,6 +1452,192 @@ static void dk_pollUI(int ticks) {
 @end
 
 // ================= 设置页 =================
+
+// ================= 本地构图引擎激活（task-4 逆向成果） =================
+// 云端路线要过 RomyServerPlanVerifier 的摘要绑定校验；本地路线完全不走网络。
+// 开关被编译期钉死在 cloud（4 处 strb wzr 全写 0），只能运行时改内存。
+
+#define DK_VM_SCAN_FN            0x10081c7c8ULL
+#define DK_VM_OFF_MODE           0x1015b68b8ULL
+#define DK_VM_OFF_PENDING_INTENT 0x1015b6868ULL
+#define DK_VM_OFF_PHOTO_MODE     0x1015b61b8ULL
+#define DK_VM_OFF_PENDING_SCAN   0x1015b6818ULL
+#define DK_VM_OFF_TABBAR_CAMCTRL 0x1015a0a88ULL
+#define DK_ZZCAMERA_IVARSIZE     10040
+
+static void *dk_scan_fn = NULL;
+static void *dk_zzcamera_weak = NULL;
+
+static inline intptr_t dk_slide(void) {
+    return (intptr_t)_dyld_get_image_vmaddr_slide(0);
+}
+
+static int32_t dk_field_offset(uint64_t vmad, uint32_t sizeHint) {
+    int32_t off = *(const volatile int32_t *)(dk_slide() + (intptr_t)vmad);
+    if (off <= 0 || off >= (int32_t)sizeHint) {
+        dk_log(@"[LOCAL] offset global 0x%llx = %d (invalid)", vmad, off);
+        return -1;
+    }
+    return off;
+}
+static inline uint8_t dk_rd8(void *b, int32_t o) { return ((const uint8_t *)b)[o]; }
+static inline void    dk_wr8(void *b, int32_t o, uint8_t v) { ((uint8_t *)b)[o] = v; }
+
+static BOOL dk_is_zzcamera(void *p) {
+    if (!p) return NO;
+    if (((uintptr_t)p & 0x7) != 0) return NO;
+    if ((uintptr_t)p < 0x100000000ULL) return NO;
+    Class cls = object_getClass((__bridge id)p);
+    if (!cls) return NO;
+    const char *n = class_getName(cls);
+    return (n && strcmp(n, "_TtC6Follow18ZZCameraController") == 0);
+}
+
+// 捕获实例：swizzle -[ZZCameraController viewDidLoad]
+static void (*dk_orig_vdl)(id, SEL) = NULL;
+static void dk_repl_vdl(id self, SEL _cmd) {
+    if (!dk_zzcamera_weak) {
+        dk_zzcamera_weak = (__bridge void *)self;
+        dk_log(@"[LOCAL] 捕获 ZZCameraController %p", dk_zzcamera_weak);
+    }
+    if (dk_orig_vdl) dk_orig_vdl(self, _cmd);
+}
+
+static BOOL dk_install_camera_capture(void) {
+    @try {
+        Class cls = NSClassFromString(@"_TtC6Follow18ZZCameraController");
+        if (!cls) { dk_log(@"[LOCAL] ZZCameraController 类不存在"); return NO; }
+        Method m = class_getInstanceMethod(cls, @selector(viewDidLoad));
+        if (!m) { dk_log(@"[LOCAL] viewDidLoad 不存在"); return NO; }
+        // 安全：只在本类自己实现了 viewDidLoad 时才 patch，避免污染 UIViewController
+        unsigned int cnt = 0;
+        Method *list = class_copyMethodList(cls, &cnt);
+        BOOL own = NO;
+        for (unsigned int i = 0; i < cnt; i++)
+            if (method_getName(list[i]) == @selector(viewDidLoad)) { own = YES; break; }
+        free(list);
+        if (!own) { dk_log(@"[LOCAL] viewDidLoad 是继承的，跳过 swizzle"); return NO; }
+        dk_orig_vdl = (void (*)(id, SEL))method_getImplementation(m);
+        method_setImplementation(m, (IMP)dk_repl_vdl);
+        dk_log(@"[LOCAL] viewDidLoad swizzle ok, orig=%p", dk_orig_vdl);
+        return YES;
+    } @catch (NSException *e) { dk_log(@"[LOCAL] capture 异常 %@", e.reason); return NO; }
+}
+
+static void *dk_camera_controller(void) {
+    __block void *found = NULL;
+    if ([NSThread isMainThread]) {
+        if (dk_is_zzcamera(dk_zzcamera_weak)) return dk_zzcamera_weak;
+    } else {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            dispatch_semaphore_signal(sem);
+        });
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    }
+    // 兜底：从 tab bar 的 cameraController ivar 找
+    @try {
+        UIWindow *kw = nil;
+        for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+            if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)sc).windows) if (w.isKeyWindow) { kw = w; break; }
+            if (kw) break;
+        }
+        if (!kw) return NULL;
+        int32_t camOff = dk_field_offset(DK_VM_OFF_TABBAR_CAMCTRL, 0x1000);
+        NSMutableArray *q = [NSMutableArray array];
+        if (kw.rootViewController) [q addObject:kw.rootViewController];
+        while (q.count) {
+            UIViewController *vc = q.firstObject; [q removeObjectAtIndex:0];
+            if (dk_is_zzcamera((__bridge void *)vc)) return (__bridge void *)vc;
+            if (camOff > 0) {
+                void *c = *(void **)((char *)(__bridge void *)vc + camOff);
+                if (dk_is_zzcamera(c)) return c;
+            }
+            for (UIViewController *ch in vc.childViewControllers) [q addObject:ch];
+            if (vc.presentedViewController) [q addObject:vc.presentedViewController];
+        }
+    } @catch (NSException *e) { dk_log(@"[LOCAL] BFS 异常 %@", e.reason); }
+    return found;
+}
+
+// self 在 x20（Swift swiftself），参数在 w0
+static void dk_call_scan(void *self, int32_t arg) {
+    register void *x20v __asm__("x20") = self;
+    register int32_t x0v __asm__("x0") = arg;
+    register void *x8v __asm__("x8") = dk_scan_fn;
+    __asm__ volatile("blr x8"
+        : "+r"(x0v)
+        : "r"(x20v), "r"(x8v)
+        : "x1","x2","x3","x4","x5","x6","x7","x9","x10","x11","x12","x13","x14",
+          "x15","x16","x17","x18","x19","x21","x22","x23","x24","x25","x26","x27",
+          "x28","x29","x30","memory","cc");
+}
+
+static BOOL dk_install_scan_fn(void) {
+    void *fn = (void *)(dk_slide() + (intptr_t)DK_VM_SCAN_FN);
+    uint32_t first = *(const volatile uint32_t *)fn;
+    if (first == 0) { dk_log(@"[LOCAL] scan fn @%p 疑似空", fn); return NO; }
+    dk_scan_fn = fn;
+    dk_log(@"[LOCAL] scan fn @%p (0x%08x)", fn, first);
+    return YES;
+}
+
+static BOOL dk_tryLocalEngine(void) {
+    @try {
+        static CFAbsoluteTime last = 0;
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (now - last < 1.0) return NO;
+        last = now;
+
+        void *ctrl = dk_camera_controller();
+        if (!ctrl) { dk_log(@"[LOCAL] step1: 没有 ZZCameraController 实例"); return NO; }
+        size_t isz = class_getInstanceSize(object_getClass((__bridge id)ctrl));
+
+        int32_t oMode = dk_field_offset(DK_VM_OFF_MODE, (uint32_t)isz);
+        int32_t oInt  = dk_field_offset(DK_VM_OFF_PENDING_INTENT, (uint32_t)isz);
+        int32_t oPho  = dk_field_offset(DK_VM_OFF_PHOTO_MODE, (uint32_t)isz);
+        int32_t oPend = dk_field_offset(DK_VM_OFF_PENDING_SCAN, (uint32_t)isz);
+        if (oMode < 0 || oInt < 0 || oPho < 0 || oPend < 0) {
+            dk_log(@"[LOCAL] step2: 偏移异常 mode=%d intent=%d photo=%d pending=%d",
+                   oMode, oInt, oPho, oPend);
+            return NO;
+        }
+        dk_log(@"[LOCAL] step2 ok: mode=%d intent=%d photo=%d pending=%d", oMode, oInt, oPho, oPend);
+
+        if (dk_rd8(ctrl, oPho) != 1) {
+            dk_wr8(ctrl, oPho, 1);
+            dk_log(@"[LOCAL] step3: isAiPhotoMode -> 1（UI 可能不同步）");
+        }
+        if (dk_rd8(ctrl, oPend) != 0) {
+            dk_log(@"[LOCAL] step3: pendingAIScanRequest=1，本次跳过");
+            return NO;
+        }
+        if (!dk_install_scan_fn()) return NO;
+
+        dk_wr8(ctrl, oMode, 1);
+        dk_wr8(ctrl, oInt, 1);
+        dk_log(@"[LOCAL] step4: mode=1 intent=1 → 调用 startAIComposeScan");
+        dk_call_scan(ctrl, 0);
+
+        uint8_t after = dk_rd8(ctrl, oMode);
+        dk_log(@"[LOCAL] step5: 调用后 mode=%u %s", after, after == 1 ? "(ok)" : "(被 App 清回 0)");
+        return (after == 1);
+    } @catch (NSException *e) {
+        dk_log(@"[LOCAL] 异常 %@", e.reason);
+        return NO;
+    }
+}
+
+static void dk_localTick(int n) {
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"dk_local_engine"]) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (dk_tryLocalEngine()) dk_log(@"[LOCAL] 本次发起成功");
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ dk_localTick(n + 1); });
+}
+
 // ================= 日志查看器（文字可选可复制） =================
 @interface DokaLogVC : UIViewController
 @property (nonatomic, strong) UITextView *tv;
@@ -1641,6 +1828,7 @@ static void dk_pollUI(int ticks) {
         [self button:@"保存" action:@selector(save)],
         [self label:@"拦截增强：拦截 App 自己的构图请求并转发给你的模型。"
                    "关闭时 App 行为同原版（构图会报域名错误）。"], netRow,
+        [self button:@"强制本地构图引擎（开/关）" action:@selector(toggleLocalEngine)],
         [self button:@"切换响应变体" action:@selector(cycleVariant)],
         [self button:@"切换配置响应变体" action:@selector(cycleCfgVariant)],
         [self button:@"自动搜索配置变体（开/关）" action:@selector(toggleAutoCfg)],
@@ -1795,6 +1983,15 @@ static void dk_pollUI(int ticks) {
     NSArray *n = @[@"A 裸对象", @"B 包 data", @"C 包 code+data", @"D 包 config"];
     dk_log(@"配置响应变体 → %ld", (long)v);
     self.status.text = [NSString stringWithFormat:@"配置变体：%@", n[v]];
+    self.status.textColor = [UIColor systemOrangeColor];
+}
+
+- (void)toggleLocalEngine {
+    BOOL on = ![[NSUserDefaults standardUserDefaults] boolForKey:@"dk_local_engine"];
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:@"dk_local_engine"];
+    dk_log(@"强制本地引擎 → %@", on ? @"开" : @"关");
+    self.status.text = on ? @"本地引擎已开：进入 AI 构图后等 1~2 秒看引导"
+                          : @"本地引擎已关";
     self.status.textColor = [UIColor systemOrangeColor];
 }
 
@@ -1994,6 +2191,14 @@ static void doka_init(void) {
 
         gStep = 10;
         dk_log(@"初始化完成，等主线程");
+
+        // 本地构图引擎激活（task-4 逆向成果）：默认开启
+        if ([[NSUserDefaults standardUserDefaults] objectForKey:@"dk_local_engine"] == nil) {
+            [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"dk_local_engine"];
+        }
+        dk_install_camera_capture();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ dk_localTick(0); });
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ dk_pollUI(0); });
