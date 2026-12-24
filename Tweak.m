@@ -808,7 +808,7 @@ static NSDictionary *vipDetail(void) {
 static id stubFor(NSString *path) {
     // 远程配置：字段来自二进制 FWDokaAppConfigKey
     if ([path containsString:@"/app/config_doka"]) {
-        return @{
+        NSDictionary *cfgb = @{
             @"show_redeem_code_entry": @NO,
             @"show_gift_card_entry": @NO,
             @"show_aliyun_on_first_ai_compose": @NO,
@@ -825,6 +825,11 @@ static id stubFor(NSString *path) {
             @"cover_image_url_en": @"",
             @"before_image_url_en": @""
         };
+        NSInteger cv = [[NSUserDefaults standardUserDefaults] integerForKey:@"dk_cfgvariant"];
+        if (cv == 1) return @{@"data": cfgb};
+        if (cv == 2) return @{@"code": @0, @"data": cfgb};
+        if (cv == 3) return @{@"config": cfgb};
+        return cfgb;
     }
     if ([path containsString:@"/common/camera_info"])
         return @{@"ai_photographer_enabled": @YES, @"ai_security_mode": cfgOr(@"dk_secmode", @"off"),
@@ -1633,6 +1638,7 @@ static void dk_pollUI(int ticks) {
         [self label:@"拦截增强：拦截 App 自己的构图请求并转发给你的模型。"
                    "关闭时 App 行为同原版（构图会报域名错误）。"], netRow,
         [self button:@"切换响应变体" action:@selector(cycleVariant)],
+        [self button:@"切换配置响应变体" action:@selector(cycleCfgVariant)],
         [self button:@"导出 App 内部状态" action:@selector(dumpState)],
         [self button:@"隐藏 / 显示 悬浮球" action:@selector(togglePill)],
         [self button:@"查看拦截日志" action:@selector(showLog)],
@@ -1769,6 +1775,15 @@ static void dk_pollUI(int ticks) {
     self.status.textColor = [UIColor systemOrangeColor];
 }
 
+- (void)cycleCfgVariant {
+    NSInteger v = ([[NSUserDefaults standardUserDefaults] integerForKey:@"dk_cfgvariant"] + 1) % 4;
+    [[NSUserDefaults standardUserDefaults] setInteger:v forKey:@"dk_cfgvariant"];
+    NSArray *n = @[@"A 裸对象", @"B 包 data", @"C 包 code+data", @"D 包 config"];
+    dk_log(@"配置响应变体 → %ld", (long)v);
+    self.status.text = [NSString stringWithFormat:@"配置变体：%@", n[v]];
+    self.status.textColor = [UIColor systemOrangeColor];
+}
+
 - (void)cycleVariant {
     NSInteger v = (variant() + 1) % 4;
     [[NSUserDefaults standardUserDefaults] setInteger:v forKey:KVariant];
@@ -1783,7 +1798,8 @@ static void dk_pollUI(int ticks) {
         NSDictionary *d = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
         NSArray *keys = [[d allKeys] sortedArrayUsingSelector:@selector(compare:)];
         dk_log(@"==== UserDefaults 共 %lu 键 ====", (unsigned long)keys.count);
-        NSArray *want = @[@"compose", @"bob", @"ai_", @"romy", @"guide", @"guidePlan", @"photographer"];
+        NSArray *want = @[@"compose", @"bob", @"ai_", @"romy", @"guide", @"photographer",
+                          @"config", @"doka", @"app", @"camera", @"security"];
         NSInteger hit = 0;
         for (NSString *k in keys) {
             BOOL match = NO;
@@ -1796,6 +1812,15 @@ static void dk_pollUI(int ticks) {
             hit++;
         }
         dk_log(@"==== 匹配 %ld 个键 ====", (long)hit);
+        // 再打一份全量，便于找配置缓存
+        dk_log(@"---- 全量键表 ----");
+        for (NSString *k in keys) {
+            id v = d[k];
+            NSString *sv = [v isKindOfClass:[NSString class]] ? v : [v description];
+            if (sv.length > 90) sv = [sv substringToIndex:90];
+            dk_log(@"  [ALL] %@ = %@", k, sv);
+        }
+        dk_log(@"---- 全量结束 ----");
         self.status.text = [NSString stringWithFormat:@"已导出 %ld 个键到日志", (long)hit];
         self.status.textColor = [UIColor systemGreenColor];
     } @catch (NSException *ex) {
