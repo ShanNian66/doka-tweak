@@ -493,26 +493,34 @@ static void dk_ensureProtocol(NSURLSessionConfiguration *cfg) {
 }
 @end
 
-static void dk_swizzleClass(Class cls, SEL orig, SEL repl) {
-    Method m1 = class_getClassMethod(cls, orig);
-    Method m2 = class_getClassMethod(cls, repl);
-    if (m1 && m2) method_exchangeImplementations(m1, m2);
-}
-static void dk_swizzleInst(Class cls, SEL orig, SEL repl) {
-    Method m1 = class_getInstanceMethod(cls, orig);
-    Method m2 = class_getInstanceMethod(cls, repl);
-    if (m1 && m2) method_exchangeImplementations(m1, m2);
+// 安全 swizzle：目标方法若继承自父类，绝不能直接交换（会改到父类，波及全进程）
+static void dk_swz(Class cls, SEL orig, SEL repl, BOOL clsMethod) {
+    Class target = clsMethod ? object_getClass(cls) : cls;
+    Method m1 = clsMethod ? class_getClassMethod(cls, orig) : class_getInstanceMethod(cls, orig);
+    Method m2 = clsMethod ? class_getClassMethod(cls, repl) : class_getInstanceMethod(cls, repl);
+    if (!m1 || !m2 || m1 == m2) return;
+    IMP i1 = method_getImplementation(m1), i2 = method_getImplementation(m2);
+    const char *t1 = method_getTypeEncoding(m1), *t2 = method_getTypeEncoding(m2);
+    if (class_addMethod(target, orig, i2, t2)) {
+        // 原本没实现（继承来的）：新加的选择器装我们的实现，repl 选择器改回父类实现
+        class_replaceMethod(target, repl, i1, t1);
+        dk_log(@"swz(add) %s", sel_getName(orig));
+    } else {
+        method_exchangeImplementations(class_getInstanceMethod(target, orig),
+                                       class_getInstanceMethod(target, repl));
+        dk_log(@"swz(xchg) %s", sel_getName(orig));
+    }
 }
 
 static void dk_installSessionHooks(void) {
     Class c = [NSURLSessionConfiguration class];
-    dk_swizzleClass(c, @selector(defaultSessionConfiguration), @selector(dk_defaultSessionConfiguration));
-    dk_swizzleClass(c, @selector(ephemeralSessionConfiguration), @selector(dk_ephemeralSessionConfiguration));
-    dk_swizzleClass(c, @selector(backgroundSessionConfigurationWithIdentifier:),
-                    @selector(dk_backgroundSessionConfigurationWithIdentifier:));
-    dk_swizzleInst(c, @selector(init), @selector(dk_init));
-    dk_swizzleInst(c, @selector(setProtocolClasses:), @selector(dk_setProtocolClasses:));
-    dk_swizzleInst(c, @selector(protocolClasses), @selector(dk_protocolClasses));
+    dk_swz(c, @selector(defaultSessionConfiguration), @selector(dk_defaultSessionConfiguration), YES);
+    dk_swz(c, @selector(ephemeralSessionConfiguration), @selector(dk_ephemeralSessionConfiguration), YES);
+    dk_swz(c, @selector(backgroundSessionConfigurationWithIdentifier:),
+           @selector(dk_backgroundSessionConfigurationWithIdentifier:), YES);
+    dk_swz(c, @selector(init), @selector(dk_init), NO);
+    dk_swz(c, @selector(setProtocolClasses:), @selector(dk_setProtocolClasses:), NO);
+    dk_swz(c, @selector(protocolClasses), @selector(dk_protocolClasses), NO);
     dk_log(@"session hooks installed");
 }
 
