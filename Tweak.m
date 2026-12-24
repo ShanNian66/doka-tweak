@@ -806,24 +806,27 @@ static NSDictionary *vipDetail(void) {
     return m;
 }
 static id stubFor(NSString *path) {
-    // 远程配置：字段来自二进制 FWDokaAppConfigKey
-    if ([path containsString:@"/app/config_doka"]) {
+    // /app/config_doka：FWDokaAppConfig（11 字段，宽容解码，但类型要对）
+    if ([path containsString:@"config_doka"]) {
         NSDictionary *cfgb = @{
-            @"show_redeem_code_entry": @NO,
+            @"show_redeem_code_entry": @YES,
             @"show_gift_card_entry": @NO,
-            @"show_aliyun_on_first_ai_compose": @NO,
-            @"show_complete_copywriting": @NO,
-            @"ai_photographer_enabled": @YES,
-            @"ai_security_mode": cfgOr(@"dk_secmode", @"off"),
-            @"commercial_welcome": @NO,
-            @"retouch_showcase": @NO,
+            @"show_aliyun_on_first_ai_compose": @YES,
+            @"show_complete_copywriting": @YES,
+            @"ai_photographer_enabled": @YES,              // ← 摄影师入口的总开关
             @"free_ai_compose_daily_cnt": @9999,
             @"plus_ai_compose_daily_cnt": @9999,
             @"free_ai_filter_daily_cnt": @9999,
             @"plus_ai_filter_daily_cnt": @9999,
-            @"before_image_url": @"",
-            @"cover_image_url_en": @"",
-            @"before_image_url_en": @""
+            @"ai_security_mode": @"compatibility",
+            @"commercial_welcome":  @{@"enabled": @NO, @"cohort_id": @"local",
+                                      @"treatment_percent": @0},
+            @"commercial_purchase": @{@"enabled": @NO, @"cohort_id": @"local",
+                                      @"treatment_percent": @0},
+            @"retouch_showcase":    @{@"enabled": @NO, @"force_control": @NO,
+                                      @"cohort_id": @"local", @"treatment_percent": @0,
+                                      @"min_app_version": @"0.0.0", @"starts_at_ms": @0},
+            @"retouch_styles": @{}
         };
         NSInteger cv = [[NSUserDefaults standardUserDefaults] integerForKey:@"dk_cfgvariant"];
         if ([[NSUserDefaults standardUserDefaults] boolForKey:@"dk_autocfg"]) {
@@ -836,10 +839,6 @@ static id stubFor(NSString *path) {
         if (cv == 3) return @{@"config": cfgb};
         return cfgb;
     }
-    if ([path containsString:@"/common/camera_info"])
-        return @{@"ai_photographer_enabled": @YES, @"ai_security_mode": cfgOr(@"dk_secmode", @"off"),
-                 @"camera_info": @{}, @"status": @"ok", @"code": @0};
-
     if ([path hasSuffix:@"/app/version_doka"])
         return @{@"version": @"2.2.36", @"build": @17, @"force_update": @NO, @"notice": @""};
     if ([path containsString:@"/apple/vip-detail"])
