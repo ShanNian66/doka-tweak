@@ -28,6 +28,36 @@
 + (BOOL)isSupported { return NO; }
 @end
 
+// ---- Attest 观测：记录客户端是否仍在尝试走 Attest ----
+@interface DCAppAttestService : NSObject
++ (BOOL)isSupported;
+- (void)generateKeyWithCompletionHandler:(void (^)(NSString *, NSError *))h;
+- (void)attestKey:(NSString *)keyId clientDataHash:(NSData *)hash
+completionHandler:(void (^)(NSData *, NSError *))h;
+- (void)generateAssertion:(NSData *)hash
+        completionHandler:(void (^)(NSData *, NSError *))h;
+@end
+
+@interface DCAppAttestService (DokaHook)
+@end
+
+@implementation DCAppAttestService (DokaHook)
+- (void)dk_generateKeyWithCompletionHandler:(void (^)(NSString *, NSError *))h {
+    dk_log(@"!!! Attest.generateKey 被调用（客户端仍在尝试 Attest）");
+    [self dk_generateKeyWithCompletionHandler:h];
+}
+- (void)dk_attestKey:(NSString *)keyId clientDataHash:(NSData *)hash
+   completionHandler:(void (^)(NSData *, NSError *))h {
+    dk_log(@"!!! Attest.attestKey 被调用 key=%@", keyId);
+    [self dk_attestKey:keyId clientDataHash:hash completionHandler:h];
+}
+- (void)dk_generateAssertion:(NSData *)hash
+           completionHandler:(void (^)(NSData *, NSError *))h {
+    dk_log(@"!!! Attest.generateAssertion 被调用（说明走了 Attest 路径）");
+    [self dk_generateAssertion:hash completionHandler:h];
+}
+@end
+
 static NSString *const KBase    = @"dk_base";
 static NSString *const KKey     = @"dk_key";
 static NSString *const KModel   = @"dk_model";
@@ -43,6 +73,22 @@ static void setCfg(NSString *k, NSString *v) {
 static NSString *cfgOr(NSString *k, NSString *def) {
     NSString *v = [[NSUserDefaults standardUserDefaults] stringForKey:k];
     return v.length ? v : def;
+}
+static NSString *const KForceLocal = @"dk_force_local";
+
+// 把构图引擎切到本地（AIComposeEngineMode = cloud | local）
+static void dk_applyEngineMode(void) {
+    BOOL force = [[NSUserDefaults standardUserDefaults] boolForKey:KForceLocal];
+    if (!force) {
+        dk_log(@"引擎模式：保持原版（cloud）");
+        return;
+    }
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u setObject:@"local" forKey:@"ai_compose_engine_mode"];
+    [u setObject:@"local" forKey:@"ai_compose_engine_mode_v1"];
+    [u setBool:YES forKey:@"ai_compose_local_testing_unlocked_v1"];
+    [u synchronize];
+    dk_log(@"引擎模式：已写入 local（ai_compose_engine_mode / _v1 / local_testing_unlocked）");
 }
 static BOOL netHookEnabled(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:KNetHook];
@@ -787,6 +833,25 @@ static void dk_installNetHooks(void) {
             if (src && dst) {
                 method_exchangeImplementations(src, dst);
                 dk_log(@"swz 安装 DCAppAttestService.isSupported");
+                // 实例方法：只观测，不改行为
+                const char *ms[] = {"generateKeyWithCompletionHandler:",
+                                    "attestKey:clientDataHash:completionHandler:",
+                                    "generateAssertion:completionHandler:"};
+                const char *rs[] = {"dk_generateKeyWithCompletionHandler:",
+                                    "dk_attestKey:clientDataHash:completionHandler:",
+                                    "dk_generateAssertion:completionHandler:"};
+                for (int i = 0; i < 3; i++) {
+                    SEL a = sel_registerName(ms[i]);
+                    SEL b = sel_registerName(rs[i]);
+                    Method m1 = class_getInstanceMethod(dc, a);
+                    Method m2 = class_getInstanceMethod(dc, b);
+                    if (m1 && m2) {
+                        method_exchangeImplementations(m1, m2);
+                        dk_log(@"swz 观测 %s", ms[i]);
+                    } else {
+                        dk_log(@"未找到 %s", ms[i]);
+                    }
+                }
             } else {
                 dk_log(@"DCAppAttestService.isSupported 未找到");
             }
@@ -986,6 +1051,7 @@ static void dk_pollUI(int ticks) {
 // ================= 设置页 =================
 @interface DokaSettingsVC : UIViewController <UITextFieldDelegate>
 @property (nonatomic, strong) UITextField *base, *key, *model, *secmode;
+@property (nonatomic, strong) UISwitch *localSwitch;
 @property (nonatomic, strong) UITextView *prompt;
 @property (nonatomic, strong) UILabel *status;
 @property (nonatomic, strong) UISwitch *netSwitch;
@@ -1043,6 +1109,11 @@ static void dk_pollUI(int ticks) {
     self.model.rightView = pick;
     self.model.rightViewMode = UITextFieldViewModeAlways;
 
+    self.localSwitch = [[UISwitch alloc] init];
+    [self.localSwitch setOn:[[NSUserDefaults standardUserDefaults] boolForKey:KForceLocal] animated:NO];
+    [self.localSwitch addTarget:self action:@selector(localSwitchChanged:)
+                forControlEvents:UIControlEventValueChanged];
+
     self.secmode = [self field:@"off" secure:NO];
     self.secmode.text = cfgOr(@"dk_secmode", @"off");
 
@@ -1079,6 +1150,8 @@ static void dk_pollUI(int ticks) {
         [self label:@"接口地址（OpenAI 兼容，含 /v1）"], self.base,
         [self label:@"API Key"], self.key,
         [self label:@"模型（点右侧「选」拉取列表）"], self.model,
+        [self label:@"强制本地构图引擎（不用模型、不走安全层，改完需彻底重启）"],
+        [self horizontalRow:@[self.localSwitch]],
         [self label:@"安全模式（ai_security_mode，默认 off）"], self.secmode,
         [self label:@"系统提示词（按 Bob 契约输出 JSON）"], self.prompt,
         [self button:@"恢复默认提示词" action:@selector(resetPrompt)],
@@ -1137,6 +1210,24 @@ static void dk_pollUI(int ticks) {
     setCfg(KPrompt, kDefaultPrompt);
     self.status.text = @"已恢复默认提示词";
     self.status.textColor = [UIColor systemGreenColor];
+}
+
+- (UIStackView *)horizontalRow:(NSArray *)views {
+    UIView *spacer = [[UIView alloc] init];
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:
+                        [@[spacer] arrayByAddingObjectsFromArray:views]];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 8;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    return row;
+}
+
+- (void)localSwitchChanged:(UISwitch *)s {
+    [[NSUserDefaults standardUserDefaults] setBool:s.on forKey:KForceLocal];
+    dk_log(@"强制本地引擎 → %@", s.on ? @"开" : @"关");
+    self.status.text = s.on ? @"已开启本地引擎，彻底划掉 App 再打开"
+                            : @"已关闭，彻底划掉 App 再打开";
+    self.status.textColor = [UIColor systemOrangeColor];
 }
 
 - (void)togglePill {
@@ -1280,6 +1371,8 @@ static void doka_init(void) {
         gStep = 1;
         [NSURLProtocol registerClass:[DokaProtocol class]];
         dk_log(@"step1 ok: NSURLProtocol 已注册（sharedSession/NSURLConnection 通路）");
+
+        dk_applyEngineMode();
 
         if (safe) {
             dk_log(@"安全模式：跳过拦截增强 hook");
