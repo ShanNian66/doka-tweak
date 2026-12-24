@@ -18,6 +18,8 @@
 //   5. 崩溃后二次启动自动恢复（并自动关掉拦截开关），App 永远进得去
 // ============================================================
 
+@class DokaSettingsVC;
+
 static NSString *const KBase    = @"dk_base";
 static NSString *const KKey     = @"dk_key";
 static NSString *const KModel   = @"dk_model";
