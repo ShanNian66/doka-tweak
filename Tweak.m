@@ -877,6 +877,20 @@ static id stubFor(NSString *path) {
     return @{@"code": @0, @"message": @"ok", @"status": @"ok"};
 }
 
+static NSData *dk_readBody(NSURLRequest *req) {
+    if (req.HTTPBody) return req.HTTPBody;
+    NSInputStream *st = req.HTTPBodyStream;
+    if (!st) return nil;
+    @try {
+        [st open];
+        NSMutableData *buf = [NSMutableData data];
+        uint8_t tmp[8192]; NSInteger n;
+        while ((n = [st read:tmp maxLength:sizeof(tmp)]) > 0) [buf appendBytes:tmp length:n];
+        [st close];
+        return buf;
+    } @catch (__unused NSException *e) { return nil; }
+}
+
 // ================= 拦截器 =================
 @interface DokaProtocol : NSURLProtocol
 + (void)prependToConfig:(NSURLSessionConfiguration *)c;
@@ -917,6 +931,15 @@ static id stubFor(NSString *path) {
                 [c URLProtocolDidFinishLoading:weakSelf];
             } @catch (__unused NSException *ex) { }
         };
+
+        if ([path containsString:@"failure-reports"] || [path containsString:@"paywall-events"]) {
+            NSData *b = dk_readBody(req);
+            NSString *t = [[NSString alloc] initWithData:b encoding:NSUTF8StringEncoding] ?: @"";
+            if (t.length > 1200) t = [t substringToIndex:1200];
+            dk_log(@"!!! 上报 %@ (%luB) >>> %@", path, (unsigned long)b.length, t);
+            send(req, @{@"status": @"ok", @"code": @0}, cb);
+            return;
+        }
 
         if ([path isEqualToString:kRefPath]) {
             NSData *img = getRefImage();
