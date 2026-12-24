@@ -322,7 +322,7 @@ static NSDictionary *parseMultipart(NSData *body, NSString *ctype) {
 static NSArray *kShotSizes(void) { return @[@"closeUp", @"nineTenths", @"sevenTenths", @"halfBody", @"fullBody"]; }
 static NSArray *kPlacements(void){ return @[@"left", @"center", @"right"]; }
 static NSArray *kPoses(void)     { return @[@"standing", @"seated", @"squatting", @"unknown"]; }
-static NSArray *kAnchors(void)   { return @[@"eyes", @"chest", @"waist", @"knee", @"none"]; }
+static NSArray *kAnchors(void)   { return @[@"eyes", @"shoulders", @"chest", @"waist", @"knees", @"unknown"]; }
 
 static double distanceForShot(NSString *s) {
     if ([s isEqualToString:@"closeUp"])     return 1.0;
@@ -357,7 +357,7 @@ static NSDictionary *normalizePlan(id p, NSInteger idx, NSString *dist, NSString
     NSString *shot   = pickEnum(p[@"shotSize"] ?: p[@"shot_size"], kShotSizes(), @"halfBody");
     NSString *place  = pickEnum(p[@"placement"], kPlacements(), @"center");
     NSString *pose   = pickEnum(p[@"pose"], kPoses(), @"standing");
-    NSString *anchor = pickEnum(p[@"cameraHeightAnchor"] ?: p[@"camera_height_anchor"], kAnchors(), @"eyes");
+    NSString *anchor = pickEnum(p[@"cameraHeightAnchor"] ?: p[@"camera_height_anchor"], kAnchors(), @"unknown");
 
     double tz = [p[@"targetZoom"] doubleValue];
     if (tz <= 0) tz = [p[@"target_zoom"] doubleValue];
@@ -413,7 +413,7 @@ static NSString *const kDefaultPrompt =
 "/ halfBody(半身≈2.2m) / fullBody(全身≈3.2m)\n"
 "- placement: left / center / right\n"
 "- pose: standing / seated / squatting / unknown\n"
-"- cameraHeightAnchor: eyes / chest / waist / knee / none\n"
+"- cameraHeightAnchor: eyes / shoulders / chest / waist / knees / unknown\n"
 "- zoom_action: in / out / none\n"
 "- decision: ok / no_person / need_subject_selection\n"
 "\n"
@@ -455,6 +455,7 @@ static void dk_migratePrompt(void) {
 
 // ================= 参考图 =================
 static NSData *gRefImage = nil;
+static NSInteger gShotW = 0, gShotH = 0;
 static NSString *const kRefPath = @"/__doka_ref.jpg";
 static void setRefImage(NSData *d) {
     @synchronized ([NSData class]) { gRefImage = d; }
@@ -512,7 +513,7 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
         @"algorithmVersion": @"2.2.36",
         @"policyVersion": @"bob-core-p0-v17",
         @"evaluationSource": @"cloud",
-        @"compositionMode": @"bob",
+        @"compositionMode": @"generalComposition",
         @"decision": @"no_person",
         @"plans": @[],
         @"filterRecommendations": @[]
@@ -539,6 +540,10 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
         }
         const uint8_t *h = img.bytes;
         UIImage *ui = [UIImage imageWithData:img];
+        if (ui.CGImage) {
+            gShotW = (NSInteger)CGImageGetWidth(ui.CGImage);
+            gShotH = (NSInteger)CGImageGetHeight(ui.CGImage);
+        }
         dk_log(@"compose: 图 %luB 头=%02x%02x%02x 解码=%@ 尺寸=%.0fx%.0f",
                (unsigned long)img.length,
                img.length > 2 ? h[0] : 0, img.length > 2 ? h[1] : 0, img.length > 2 ? h[2] : 0,
@@ -632,6 +637,30 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
 
             envelope[@"decision"] = decision;
             envelope[@"plans"] = out;
+
+            // 补齐客户端 CodingKeys 里其余字段，避免解码失败
+            long long nowMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000);
+            envelope[@"sourceDigest"] = @"local";
+            envelope[@"cameraStateDigest"] = @"local";
+            envelope[@"installationID"] = @"local";
+            envelope[@"iat"] = @(nowMs);
+            envelope[@"exp"] = @(nowMs + 300000);
+            envelope[@"filterInputCandidateID"] = @"";
+            envelope[@"observedPosture"] = @"standing";
+            envelope[@"outlineURL"] = envelope[@"referenceURL"];
+            envelope[@"pixelWidth"] = @(gShotW);
+            envelope[@"pixelHeight"] = @(gShotH);
+
+            NSDictionary *sub = nil;
+            if (out.count) sub = ((NSDictionary *)out[0])[@"subjectRect"];
+            double sx = [sub[@"x"] doubleValue], sy = [sub[@"y"] doubleValue];
+            double sh = [sub[@"height"] doubleValue];
+            if (sh <= 0) sh = 0.6;
+            envelope[@"headX"] = @(sx + 0.5 * [sub[@"width"] doubleValue]);
+            envelope[@"headY"] = @(sy + 0.06);
+            envelope[@"headHeight"] = @(sh * 0.16);
+            envelope[@"bodyRegion"] = sub ?: @{@"x": @0.3, @"y": @0.1,
+                                               @"width": @0.4, @"height": @0.8};
             dk_log(@"compose: ✓ decision=%@ plans=%lu（模型自报 decision=%@，plans=%lu）",
                    decision, (unsigned long)out.count,
                    o[@"decision"] ?: @"无", (unsigned long)plans.count);
