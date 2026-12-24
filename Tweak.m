@@ -274,6 +274,25 @@ static NSHTTPURLResponse *resp200(NSURLRequest *req, NSString *ctype) {
                                       HTTPVersion:@"HTTP/1.1"
                                      headerFields:h];
 }
+// 426 + secure_client_required：客户端兼容性门禁 0x1009cc9fc 的唯一通过条件
+static void send426(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse *, NSError *)) {
+    NSDictionary *body = @{@"code": @"secure_client_required",
+                           @"error": @"secure_client_required",
+                           @"message": @"AI 服务暂不可用"};
+    NSData *d = jsonData(body) ?: [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableDictionary *h = [NSMutableDictionary dictionary];
+    h[@"Content-Type"] = @"application/json";
+    h[@"X-Doka-AI-Security-Mode"] = @"compatibility";
+    h[@"X-Doka-Free-Compose-Remaining"] = @"9999";
+    h[@"X-Doka-Free-Compose-Ledger"] = @"local";
+    h[@"X-Doka-Free-Compose-Reset-At"] = @"0";
+    NSHTTPURLResponse *r = [[NSHTTPURLResponse alloc] initWithURL:req.URL
+                                                      statusCode:426
+                                                     HTTPVersion:@"HTTP/1.1"
+                                                    headerFields:h];
+    cb(d, r, nil);
+}
+
 static void send(NSURLRequest *req, id obj, void (^cb)(NSData *, NSURLResponse *, NSError *)) {
     NSData *d = jsonData(obj) ?: [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
     cb(d, resp200(req, @"application/json"), nil);
@@ -1010,6 +1029,13 @@ static NSData *dk_readBody(NSURLRequest *req) {
                 send(req, @{@"code": @0, @"status": @"ok"}, cb);
                 return;
             }
+            // /ai_camera/v2：客户端只认 426 + secure_client_required，不解析 body
+            if ([path hasSuffix:@"/v2"] || [path containsString:@"/ai_camera/v2"]) {
+                dk_log(@"compose: → 426 secure_client_required（触发客户端兼容路径）");
+                send426(req, cb);
+                return;
+            }
+
             // 其余 ai_camera/* 一律当构图处理，并把原始请求打出来
             dk_log(@"=== COMPOSE REQ url=%@", req.URL.absoluteString);
             dk_log(@"    headers=%@", req.allHTTPHeaderFields);
@@ -1583,46 +1609,27 @@ static BOOL dk_install_scan_fn(void) {
     return YES;
 }
 
+// 依据 local-runtime 结论：
+//  - 不强写 isAiPhotoMode（150 处读取，会让 UI 错乱）
+//  - 不自己调 startAIComposeScan（self 在 x20，风险高）
+//  - 只持续把 activeAIComposeEngineMode 置 1，用户点「AI 优化」按钮时自然走 local 分支
 static BOOL dk_tryLocalEngine(void) {
     @try {
-        static CFAbsoluteTime last = 0;
-        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        if (now - last < 1.0) return NO;
-        last = now;
-
         void *ctrl = dk_camera_controller();
-        if (!ctrl) { dk_log(@"[LOCAL] step1: 没有 ZZCameraController 实例"); return NO; }
+        if (!ctrl) return NO;
         size_t isz = class_getInstanceSize(object_getClass((__bridge id)ctrl));
 
         int32_t oMode = dk_field_offset(DK_VM_OFF_MODE, (uint32_t)isz);
         int32_t oInt  = dk_field_offset(DK_VM_OFF_PENDING_INTENT, (uint32_t)isz);
-        int32_t oPho  = dk_field_offset(DK_VM_OFF_PHOTO_MODE, (uint32_t)isz);
-        int32_t oPend = dk_field_offset(DK_VM_OFF_PENDING_SCAN, (uint32_t)isz);
-        if (oMode < 0 || oInt < 0 || oPho < 0 || oPend < 0) {
-            dk_log(@"[LOCAL] step2: 偏移异常 mode=%d intent=%d photo=%d pending=%d",
-                   oMode, oInt, oPho, oPend);
-            return NO;
-        }
-        dk_log(@"[LOCAL] step2 ok: mode=%d intent=%d photo=%d pending=%d", oMode, oInt, oPho, oPend);
+        if (oMode < 0 || oInt < 0) return NO;
 
-        if (dk_rd8(ctrl, oPho) != 1) {
-            dk_wr8(ctrl, oPho, 1);
-            dk_log(@"[LOCAL] step3: isAiPhotoMode -> 1（UI 可能不同步）");
+        uint8_t before = dk_rd8(ctrl, oMode);
+        if (before != 1) {
+            dk_wr8(ctrl, oMode, 1);
+            dk_log(@"[LOCAL] mode %u -> 1（用户点「AI 优化」即走本地分支）", before);
         }
-        if (dk_rd8(ctrl, oPend) != 0) {
-            dk_log(@"[LOCAL] step3: pendingAIScanRequest=1，本次跳过");
-            return NO;
-        }
-        if (!dk_install_scan_fn()) return NO;
-
-        dk_wr8(ctrl, oMode, 1);
-        dk_wr8(ctrl, oInt, 1);
-        dk_log(@"[LOCAL] step4: mode=1 intent=1 → 调用 startAIComposeScan");
-        dk_call_scan(ctrl, 0);
-
-        uint8_t after = dk_rd8(ctrl, oMode);
-        dk_log(@"[LOCAL] step5: 调用后 mode=%u %s", after, after == 1 ? "(ok)" : "(被 App 清回 0)");
-        return (after == 1);
+        if (dk_rd8(ctrl, oInt) != 1) dk_wr8(ctrl, oInt, 1);
+        return YES;
     } @catch (NSException *e) {
         dk_log(@"[LOCAL] 异常 %@", e.reason);
         return NO;
@@ -1631,10 +1638,9 @@ static BOOL dk_tryLocalEngine(void) {
 
 static void dk_localTick(int n) {
     if (![[NSUserDefaults standardUserDefaults] boolForKey:@"dk_local_engine"]) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (dk_tryLocalEngine()) dk_log(@"[LOCAL] 本次发起成功");
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+    dispatch_async(dispatch_get_main_queue(), ^{ dk_tryLocalEngine(); });
+    // handleExposurePan: 会把 mode 清回 0，所以每 0.5 秒维持一次
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ dk_localTick(n + 1); });
 }
 
@@ -2196,6 +2202,15 @@ static void doka_init(void) {
         if ([[NSUserDefaults standardUserDefaults] objectForKey:@"dk_local_engine"] == nil) {
             [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"dk_local_engine"];
         }
+        // local-runtime 推荐的现成调试键，可能直接输出管线日志
+        @try {
+            NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+            [u setBool:YES forKey:@"ai_compose_perf_probe_enabled"];
+            [u setBool:YES forKey:@"aiComposeDebugLabel"];
+            [u setBool:YES forKey:@"debug.aiComposeGeoLog"];
+            [u synchronize];
+            dk_log(@"已开启本地构图调试键");
+        } @catch (__unused NSException *e) { }
         dk_install_camera_capture();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ dk_localTick(0); });
