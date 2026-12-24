@@ -138,18 +138,6 @@ static NSString *cfgOr(NSString *k, NSString *def) {
 static NSString *const KForceLocal = @"dk_force_local";
 
 // 把构图引擎切到本地（AIComposeEngineMode = cloud | local）
-// 旧版提示词含保守的「身高不足画面 15%」判定，迁移到新版
-static void dk_migratePrompt(void) {
-    @try {
-        NSString *cur = [[NSUserDefaults standardUserDefaults] stringForKey:KPrompt];
-        if (!cur.length) return;
-        if ([cur containsString:@"身高不足画面 15%"]) {
-            setCfg(KPrompt, kDefaultPrompt);
-            dk_log(@"提示词已迁移到新版（放宽无人判定）");
-        }
-    } @catch (__unused NSException *e) { }
-}
-
 static void dk_applyEngineMode(void) {
     BOOL force = [[NSUserDefaults standardUserDefaults] boolForKey:KForceLocal];
     if (!force) {
@@ -452,6 +440,18 @@ static NSString *const kDefaultPrompt =
 "\"shotSize\":\"halfBody\",\"placement\":\"center\",\"pose\":\"standing\","
 "\"cameraHeightAnchor\":\"eyes\",\"targetZoom\":1.3,\"zoom_action\":\"in\","
 "\"reason\":\"主体偏左，右移取景并推近到半身\"}]}";
+
+// 旧版提示词含保守的「身高不足画面 15%」判定，迁移到新版
+static void dk_migratePrompt(void) {
+    @try {
+        NSString *cur = [[NSUserDefaults standardUserDefaults] stringForKey:KPrompt];
+        if (!cur.length) return;
+        if ([cur containsString:@"身高不足画面 15%"]) {
+            setCfg(KPrompt, kDefaultPrompt);
+            dk_log(@"提示词已迁移到新版（放宽无人判定）");
+        }
+    } @catch (__unused NSException *e) { }
+}
 
 // ================= 参考图 =================
 static NSData *gRefImage = nil;
