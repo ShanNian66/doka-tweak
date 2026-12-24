@@ -2,23 +2,27 @@
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
+#import <signal.h>
+#import <fcntl.h>
+#import <unistd.h>
 #import <string.h>
 #import <stdlib.h>
 
 // ============================================================
-//  doka-tweak v3 —— 全防御式
-//  设计原则：
-//   1. 绝不 class_addMethod 到 Swift 类（只读方法表，会崩）
-//   2. 每个 hook 都包 @try/@catch，失败即静默跳过，App 照常跑
-//   3. 崩溃循环保护：连续启动失败自动进安全模式，不加载任何 hook
-//   4. 所有桩返回按二进制里反推出的真实字段补全
+//  doka-tweak v4 —— 防崩 + 可诊断
+//  与 v3 的区别：
+//   1. 拦截增强默认关闭：首启行为 = 已验证能跑的 v1（registerClass + 入口）
+//   2. 删除 dk_ensureProtocol / object_setIvar —— 不再碰任何私有 ivar
+//   3. 入口按钮改为轮询查找「我的」页，零方法交换（v3 靠 hook viewDidAppear）
+//   4. 拦截 hook 分步安装，每步写日志；崩溃信号(siginfo)写盘
+//   5. 崩溃后二次启动自动恢复（并自动关掉拦截开关），App 永远进得去
 // ============================================================
 
-static NSString *const KBase   = @"dk_base";
-static NSString *const KKey    = @"dk_key";
-static NSString *const KModel  = @"dk_model";
+static NSString *const KBase    = @"dk_base";
+static NSString *const KKey     = @"dk_key";
+static NSString *const KModel   = @"dk_model";
 static NSString *const KPrompt = @"dk_prompt";
-static NSString *const KSafe   = @"dk_safe_mode";   // YES = 本次不加载 hook
+static NSString *const KNetHook = @"dk_net_hook";   // 拦截增强开关，默认 NO
 
 static NSString *cfg(NSString *k) {
     return [[NSUserDefaults standardUserDefaults] stringForKey:k] ?: @"";
@@ -26,71 +30,108 @@ static NSString *cfg(NSString *k) {
 static void setCfg(NSString *k, NSString *v) {
     [[NSUserDefaults standardUserDefaults] setObject:(v ?: @"") forKey:k];
 }
+static BOOL netHookEnabled(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:KNetHook];
+}
 
-// ================= 日志 =================
+// ================= 崩溃捕获 =================
+static int gLogFd = -1;
+static volatile int gStep = 0;   // 0=boot 1=注册protocol 2=getter hook 3=factory hook 4=web hook 10=init完 20=主循环活着 30=启动成功
+
 static NSString *dk_logPath(void) {
     return [NSTemporaryDirectory() stringByAppendingPathComponent:@"doka-tweak.log"];
 }
+static NSString *dk_markerPath(void) {
+    return [NSTemporaryDirectory() stringByAppendingPathComponent:@"doka-tweak.pending"];
+}
+
+// async-signal-safe 整数转字符串
+static size_t dk_utoa(char *buf, unsigned long v) {
+    char t[32]; size_t n = 0;
+    if (v == 0) { buf[0] = '0'; return 1; }
+    while (v > 0) { t[n++] = (char)('0' + (v % 10)); v /= 10; }
+    size_t w = 0;
+    while (n > 0) buf[w++] = t[--n];
+    return w;
+}
+
+static void dk_write_raw(const char *s, size_t n) {
+    if (gLogFd >= 0 && n > 0) {
+        ssize_t r = write(gLogFd, s, n);
+        (void)r;
+    }
+}
+
+static void dk_crash_handler(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    char buf[112]; size_t n = 0;
+    const char *a = "\n[CRASH] sig=";
+    memcpy(buf, a, 13); n += 13;
+    n += dk_utoa(buf + n, (unsigned long)sig);
+    const char *b = " step=";
+    memcpy(buf + n, b, 6); n += 6;
+    n += dk_utoa(buf + n, (unsigned long)gStep);
+    const char *c = " addr=0x";
+    memcpy(buf + n, c, 8); n += 8;
+    unsigned long v = (unsigned long)(si ? si->si_addr : 0);
+    char hx[17]; hx[16] = 0;
+    for (int i = 15; i >= 0; i--) { hx[i] = "0123456789abcdef"[v & 0xf]; v >>= 4; }
+    memcpy(buf + n, hx, 16); n += 16;
+    buf[n++] = '\n';
+    dk_write_raw(buf, n);
+    // 恢复默认处理，让系统照常生成崩溃报告(.ips)
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void dk_installCrashHandlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = dk_crash_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGFPE, &sa, NULL);
+    sigaction(SIGTRAP, &sa, NULL);
+}
+
+static void dk_uncaught(NSException *e) {
+    NSString *s = [NSString stringWithFormat:@"\n[EXCEPTION] %@ %@\n%@",
+                   e.name, e.reason ?: @"", [e.callStackSymbols componentsJoinedByString:@"\n"]];
+    dk_write_raw([s UTF8String], [s lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+}
+
+// ================= 日志（正常路径） =================
 static void dk_log(NSString *fmt, ...) {
     @try {
         va_list ap; va_start(ap, fmt);
         NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
         va_end(ap);
-        NSString *line = [s stringByAppendingString:@"\n"];
-        NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
-        NSFileManager *fm = [NSFileManager defaultManager];
-        if (![fm fileExistsAtPath:dk_logPath()]) {
-            [d writeToFile:dk_logPath() atomically:NO];
-        } else {
-            NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:dk_logPath()];
-            [h seekToEndOfFile];
-            [h writeData:d];
-            [h closeFile];
-        }
+        NSString *ts = [NSDateFormatter localizedStringFromDate:[NSDate date]
+                                                      dateStyle:NSDateFormatterNoStyle
+                                                      timeStyle:NSDateFormatterMediumStyle];
+        NSString *line = [NSString stringWithFormat:@"%@ %@\n", ts, s];
+        dk_write_raw([line UTF8String], [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
     } @catch (__unused NSException *e) { }
 }
-
-// ================= 崩溃循环保护 =================
-static NSString *dk_markerPath(void) {
-    return [NSTemporaryDirectory() stringByAppendingPathComponent:@"doka-tweak.pending"];
-}
-static NSString *dk_okPath(void) {
-    return [NSTemporaryDirectory() stringByAppendingPathComponent:@"doka-tweak.ok"];
-}
-
-// 返回 YES 表示本次要进安全模式
-static BOOL dk_checkSafeMode(void) {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    BOOL pending = [fm fileExistsAtPath:dk_markerPath()];
-    BOOL ok      = [fm fileExistsAtPath:dk_okPath()];
-    if (pending && !ok) {
-        // 上次启动了但没跑过 8 秒 → 判定上次崩了
-        return YES;
-    }
-    [[NSData data] writeToFile:dk_markerPath() atomically:NO];
-    return NO;
-}
-
-static BOOL gSafeMode = NO;
-static BOOL gHooked   = NO;
 
 // ================= 常量 =================
 static BOOL isMine(NSURLRequest *r) {
     NSString *h = r.URL.host ?: @"";
     return [h containsString:@"dokacdn"] || [h containsString:@"yindoka"];
 }
-
 static NSData *jsonData(id o) {
     if (!o || ![NSJSONSerialization isValidJSONObject:o]) return nil;
     return [NSJSONSerialization dataWithJSONObject:o options:0 error:nil];
 }
-
 static NSHTTPURLResponse *resp200(NSURLRequest *req, NSString *ctype) {
     return [[NSHTTPURLResponse alloc] initWithURL:req.URL statusCode:200
                                       HTTPVersion:@"HTTP/1.1"
                                      headerFields:@{@"Content-Type": ctype ?: @"application/json"}];
 }
-
 static void send(NSURLRequest *req, id obj, void (^cb)(NSData *, NSURLResponse *, NSError *)) {
     NSData *d = jsonData(obj) ?: [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
     cb(d, resp200(req, @"application/json"), nil);
@@ -182,7 +223,6 @@ static NSDictionary *normRect(id r) {
     w = MAX(0.05, MIN(1.0 - x, w)); h = MAX(0.05, MIN(1.0 - y, h));
     return @{@"x": @(x), @"y": @(y), @"width": @(w), @"height": @(h)};
 }
-
 static NSDictionary *normalizePlan(id p, NSInteger idx, NSString *dist, NSString *zoom) {
     NSMutableDictionary *o = [NSMutableDictionary dictionary];
     if (![p isKindOfClass:[NSDictionary class]]) p = @{};
@@ -273,10 +313,9 @@ static NSString *const kDefaultPrompt =
 "\"cameraHeightAnchor\":\"eyes\",\"targetZoom\":1.3,\"zoom_action\":\"in\","
 "\"reason\":\"主体偏左，右移取景并推近到半身\"}]}";
 
-// ================= 参考图（回填给客户端，让本地引擎有对照） =================
+// ================= 参考图 =================
 static NSData *gRefImage = nil;
 static NSString *const kRefPath = @"/__doka_ref.jpg";
-
 static void setRefImage(NSData *d) {
     @synchronized ([NSData class]) { gRefImage = d; }
 }
@@ -287,24 +326,20 @@ static NSData *getRefImage(void) {
 // ================= 构图处理 =================
 static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse *, NSError *)) {
     NSDictionary *f = parseMultipart(req.HTTPBody, req.allHTTPHeaderFields[@"Content-Type"]);
-    if (!f) {
-        // 可能是流式 body
+    if (!f && req.HTTPBodyStream) {
         NSInputStream *s = req.HTTPBodyStream;
-        if (s) {
-            [s open];
-            NSMutableData *buf = [NSMutableData data];
-            uint8_t tmp[8192]; NSInteger n;
-            while ((n = [s read:tmp maxLength:sizeof(tmp)]) > 0) [buf appendBytes:tmp length:n];
-            [s close];
-            f = parseMultipart(buf, req.allHTTPHeaderFields[@"Content-Type"]);
-        }
+        [s open];
+        NSMutableData *buf = [NSMutableData data];
+        uint8_t tmp[8192]; NSInteger n;
+        while ((n = [s read:tmp maxLength:sizeof(tmp)]) > 0) [buf appendBytes:tmp length:n];
+        [s close];
+        f = parseMultipart(buf, req.allHTTPHeaderFields[@"Content-Type"]);
     }
     NSData *img = f[@"__image"];
     NSString *base = cfg(KBase), *key = cfg(KKey), *model = cfg(KModel);
     NSString *requestID = f[@"request_id"] ?: [[NSUUID UUID] UUIDString];
 
-    dk_log(@"compose: fields=%@ img=%lu base=%@ model=%@",
-           [[f allKeys] componentsJoinedByString:@","],
+    dk_log(@"compose: img=%luB base=%@ model=%@",
            (unsigned long)img.length, base.length ? @"set" : @"EMPTY",
            model.length ? model : @"EMPTY");
 
@@ -321,7 +356,7 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
     } mutableCopy];
 
     if (!base.length || !model.length || !img.length) {
-        dk_log(@"compose: 配置不全或缺图，返回 no_person");
+        dk_log(@"compose: 配置不全或缺图 → no_person");
         send(req, envelope, cb);
         return;
     }
@@ -415,7 +450,7 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
     [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:done] resume];
 }
 
-// ================= 桩（按真实字段补全） =================
+// ================= 桩 =================
 static NSDictionary *entitlementFields(void) {
     return @{@"has_plus": @YES, @"has_plus_lifetime": @NO, @"has_plus_yearly": @YES,
              @"has_pro": @YES, @"has_filter_membership": @YES, @"has_romy_lite": @YES,
@@ -425,7 +460,6 @@ static NSDictionary *entitlementFields(void) {
              @"entitlement_status": @"active", @"entitlement_source": @"local",
              @"entitlement_deadline_ms": @(4102444800000LL)};
 }
-
 static NSDictionary *vipDetail(void) {
     NSMutableDictionary *m = [entitlementFields() mutableCopy];
     [m addEntriesFromDictionary:@{
@@ -440,14 +474,11 @@ static NSDictionary *vipDetail(void) {
         @"vip_type": @"yearly", @"vip_expired_date": @"2099-12-31T00:00:00Z"}];
     return m;
 }
-
 static id stubFor(NSString *path) {
     if ([path hasSuffix:@"/app/version_doka"])
         return @{@"version": @"2.2.36", @"build": @17, @"force_update": @NO, @"notice": @""};
-
     if ([path containsString:@"/apple/vip-detail"])
         return vipDetail();
-
     if ([path containsString:@"/security/v1/sessions"]) {
         NSMutableDictionary *m = [entitlementFields() mutableCopy];
         [m addEntriesFromDictionary:@{
@@ -487,15 +518,27 @@ static id stubFor(NSString *path) {
 }
 
 // ================= 拦截器 =================
-@interface DokaProtocol : NSURLProtocol @end
+@interface DokaProtocol : NSURLProtocol
++ (void)prependToConfig:(NSURLSessionConfiguration *)c;
+@end
 
 @implementation DokaProtocol
-+ (BOOL)canInitWithRequest:(NSURLRequest *)r {
-    if ([NSURLProtocol propertyForKey:@"dk_handled" inRequest:r]) return NO;
-    return isMine(r);
-}
++ (BOOL)canInitWithRequest:(NSURLRequest *)r { return isMine(r); }
 + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)r { return r; }
 - (void)stopLoading { }
+
+// 把拦截器塞进配置对象（公开属性，不碰任何私有 ivar）
++ (void)prependToConfig:(NSURLSessionConfiguration *)c {
+    if (!c) return;
+    @try {
+        NSArray *a = c.protocolClasses;
+        if ([a containsObject:self]) return;
+        NSMutableArray *m = a ? [a mutableCopy] : [NSMutableArray array];
+        if (!m) return;
+        [m insertObject:self atIndex:0];
+        c.protocolClasses = m;
+    } @catch (__unused NSException *e) { }
+}
 
 - (void)startLoading {
     @try {
@@ -542,74 +585,18 @@ static id stubFor(NSString *path) {
 }
 @end
 
-// ================= 会话配置注入（安全 swizzle，不碰 Swift 类） =================
-static BOOL gPatching = NO;
-
-static void dk_ensureProtocol(NSURLSessionConfiguration *cfgObj) {
-    if (!cfgObj || gPatching) return;
-    Class pc = objc_getClass("DokaProtocol");
-    if (!pc) return;
-    @try {
-        Ivar iv = class_getInstanceVariable([NSURLSessionConfiguration class], "_protocolClasses");
-        if (iv) {
-            id cur = object_getIvar(cfgObj, iv);
-            NSMutableArray *ps = [cur isKindOfClass:[NSArray class]] ? [cur mutableCopy] : [NSMutableArray array];
-            for (id c in ps) if ((Class)c == pc) return;
-            [ps insertObject:pc atIndex:0];
-            object_setIvar(cfgObj, iv, ps);
-            return;
-        }
-        NSArray *cur = [cfgObj protocolClasses];
-        NSMutableArray *ps = cur ? [cur mutableCopy] : [NSMutableArray array];
-        for (id c in ps) if ((Class)c == pc) return;
-        [ps insertObject:pc atIndex:0];
-        gPatching = YES;
-        [cfgObj setProtocolClasses:ps];
-        gPatching = NO;
-    } @catch (NSException *ex) {
-        gPatching = NO;
-        dk_log(@"ensureProtocol 异常 %@", ex.reason);
-    }
-}
-
-@interface NSURLSessionConfiguration (DokaFix) @end
-@implementation NSURLSessionConfiguration (DokaFix)
-+ (NSURLSessionConfiguration *)dk_defaultSessionConfiguration {
-    NSURLSessionConfiguration *c = [self dk_defaultSessionConfiguration];
-    dk_ensureProtocol(c); return c;
-}
-+ (NSURLSessionConfiguration *)dk_ephemeralSessionConfiguration {
-    NSURLSessionConfiguration *c = [self dk_ephemeralSessionConfiguration];
-    dk_ensureProtocol(c); return c;
-}
-+ (NSURLSessionConfiguration *)dk_backgroundSessionConfigurationWithIdentifier:(NSString *)i {
-    NSURLSessionConfiguration *c = [self dk_backgroundSessionConfigurationWithIdentifier:i];
-    dk_ensureProtocol(c); return c;
-}
-- (void)dk_setProtocolClasses:(NSArray *)a {
-    [self dk_setProtocolClasses:a];
-    dk_ensureProtocol(self);
-}
-- (NSArray *)dk_protocolClasses {
-    NSArray *a = [self dk_protocolClasses];
-    Class pc = objc_getClass("DokaProtocol");
-    if (!pc || ![a isKindOfClass:[NSArray class]]) return a;
-    for (id c in a) if (c == pc) return a;
-    NSMutableArray *m = [a mutableCopy];
-    if (!m) return a;
-    [m insertObject:pc atIndex:0];
-    return m;
-}
-@end
-
-// 只交换本类已实现的方法，绝不 class_addMethod 到可能只读的类
+// ================= 拦截增强 hook（开关控制，分步安装） =================
 static void dk_swz(Class cls, SEL orig, SEL repl, BOOL clsMethod) {
     @try {
         Class target = clsMethod ? object_getClass(cls) : cls;
+        const char *cn = class_getName(target);
+        if (cn && cn[0] == '_' && cn[1] == 'T' && cn[2] == 't') {
+            dk_log(@"swz 跳过 Swift 类 %s", cn);
+            return;
+        }
         Method m1 = clsMethod ? class_getClassMethod(cls, orig) : class_getInstanceMethod(cls, orig);
         Method m2 = clsMethod ? class_getClassMethod(cls, repl) : class_getInstanceMethod(cls, repl);
-        if (!m1 || !m2 || m1 == m2) return;
-        // 必须是该类自己实现的方法，否则交换会改到父类（波及全进程）
+        if (!m1 || !m2 || m1 == m2) { dk_log(@"swz 缺方法 %s", sel_getName(orig)); return; }
         unsigned int cnt = 0;
         Method *list = class_copyMethodList(target, &cnt);
         BOOL direct = NO;
@@ -620,58 +607,192 @@ static void dk_swz(Class cls, SEL orig, SEL repl, BOOL clsMethod) {
         if (!direct) { dk_log(@"swz 跳过(继承) %s", sel_getName(orig)); return; }
         method_exchangeImplementations(class_getInstanceMethod(target, orig),
                                        class_getInstanceMethod(target, repl));
-        dk_log(@"swz %s", sel_getName(orig));
+        dk_log(@"swz 安装 %s", sel_getName(orig));
     } @catch (NSException *ex) {
-        dk_log(@"swz 失败 %s: %@", sel_getName(orig), ex.reason);
+        dk_log(@"swz 异常 %s: %@", sel_getName(orig), ex.reason);
     }
 }
 
-static void dk_installSessionHooks(void) {
-    Class c = [NSURLSessionConfiguration class];
-    dk_swz(c, @selector(defaultSessionConfiguration), @selector(dk_defaultSessionConfiguration), YES);
-    dk_swz(c, @selector(ephemeralSessionConfiguration), @selector(dk_ephemeralSessionConfiguration), YES);
-    dk_swz(c, @selector(backgroundSessionConfigurationWithIdentifier:),
-           @selector(dk_backgroundSessionConfigurationWithIdentifier:), YES);
-    dk_swz(c, @selector(setProtocolClasses:), @selector(dk_setProtocolClasses:), NO);
-    dk_swz(c, @selector(protocolClasses), @selector(dk_protocolClasses), NO);
+@interface NSURLSessionConfiguration (DokaFix) @end
+@implementation NSURLSessionConfiguration (DokaFix)
++ (NSURLSessionConfiguration *)dk_defaultSessionConfiguration {
+    gStep = 22;
+    @try {
+        NSURLSessionConfiguration *c = [self dk_defaultSessionConfiguration];
+        [DokaProtocol prependToConfig:c];
+        return c;
+    } @finally { gStep = 10; }
 }
-
-// ================= WKWebView：协议页本地渲染 =================
-// WKWebView 不走 NSURLProtocol，只能换掉 loadRequest
-static NSString *dk_localHTML(NSString *path) {
-    BOOL privacy = [path containsString:@"privacy_policy"];
-    NSString *title = privacy ? @"隐私政策" : @"用户协议";
-    return [NSString stringWithFormat:
-        @"<html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<style>body{font-family:-apple-system;padding:20px;line-height:1.7;color:#222}"
-        "h1{font-size:20px}small{color:#888}</style></head><body>"
-        "<h1>%@</h1><p>本应用为个人自用离线版本，不向任何第三方服务器上传数据。</p>"
-        "<p>相机、相册与滤镜处理全部在本机完成。AI 构图功能由你自行配置的模型接口提供，"
-        "请求只发送到你填写的地址。</p>"
-        "<p>本机不收集设备标识、位置信息或使用行为。</p>"
-        "<small>Doka %@ · 离线版</small></body></html>", title, @"2.2.36"];
++ (NSURLSessionConfiguration *)dk_ephemeralSessionConfiguration {
+    gStep = 22;
+    @try {
+        NSURLSessionConfiguration *c = [self dk_ephemeralSessionConfiguration];
+        [DokaProtocol prependToConfig:c];
+        return c;
+    } @finally { gStep = 10; }
 }
+- (NSArray *)dk_protocolClasses {
+    gStep = 21;
+    @try {
+        NSArray *a = [self dk_protocolClasses];
+        Class pc = [DokaProtocol class];
+        if (![a isKindOfClass:[NSArray class]]) return a;
+        for (id c in a) if (c == pc) return a;
+        NSMutableArray *m = [a mutableCopy];
+        if (!m) return a;
+        [m insertObject:pc atIndex:0];
+        return m;
+    } @finally { gStep = 10; }
+}
+@end
 
 @interface WKWebView (DokaFix) @end
 @implementation WKWebView (DokaFix)
 - (WKNavigation *)dk_loadRequest:(NSURLRequest *)req {
+    gStep = 23;
     @try {
         NSString *path = req.URL.path ?: @"";
         if (isMine(req) && [path containsString:@"/web/"]) {
             dk_log(@"web 本地渲染 %@", path);
-            [self loadHTMLString:dk_localHTML(path) baseURL:req.URL];
+            BOOL privacy = [path containsString:@"privacy_policy"];
+            NSString *title = privacy ? @"隐私政策" : @"用户协议";
+            NSString *html = [NSString stringWithFormat:
+                @"<html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                "<style>body{font-family:-apple-system;padding:20px;line-height:1.7;color:#222}"
+                "h1{font-size:20px}small{color:#888}</style></head><body>"
+                "<h1>%@</h1><p>本应用为个人自用离线版本，不向任何第三方服务器上传数据。</p>"
+                "<p>相机、相册与滤镜处理全部在本机完成。AI 构图由你自行配置的模型接口提供，"
+                "请求只发送到你填写的地址。</p>"
+                "<p>本机不收集设备标识、位置信息或使用行为。</p>"
+                "<small>Doka 2.2.36 · 离线版</small></body></html>", title];
+            [self loadHTMLString:html baseURL:req.URL];
             return nil;
         }
     } @catch (__unused NSException *ex) { }
-    return [self dk_loadRequest:req];
+    WKNavigation *n = [self dk_loadRequest:req];
+    gStep = 10;
+    return n;
 }
 @end
 
-static void dk_installWebHooks(void) {
+static void dk_installNetHooks(void) {
+    // step 2: getter（只读路径，最安全）
+    gStep = 2;
+    dk_log(@"安装 step2: protocolClasses getter");
+    dk_swz([NSURLSessionConfiguration class], @selector(protocolClasses),
+           @selector(dk_protocolClasses), NO);
+
+    // step 3: 配置工厂（创建时把拦截器塞进去）
+    gStep = 3;
+    dk_log(@"安装 step3: config 工厂方法");
+    dk_swz([NSURLSessionConfiguration class], @selector(defaultSessionConfiguration),
+           @selector(dk_defaultSessionConfiguration), YES);
+    dk_swz([NSURLSessionConfiguration class], @selector(ephemeralSessionConfiguration),
+           @selector(dk_ephemeralSessionConfiguration), YES);
+
+    // step 4: WKWebView（协议页本地渲染）
+    gStep = 4;
+    dk_log(@"安装 step4: WKWebView loadRequest");
     dk_swz([WKWebView class], @selector(loadRequest:), @selector(dk_loadRequest:), NO);
+
+    gStep = 10;
+    dk_log(@"拦截增强安装完成");
 }
 
-// ================= 设置页 =================
+// ================= 「我的」页入口（轮询，零 swizzle） =================
+@interface DokaProxy : NSObject
++ (instancetype)shared;
+- (void)openSettings;
+@end
+
+static char kEntryKey;
+
+static void dk_attachPill(UIViewController *vc) {
+    if (!vc.isViewLoaded) return;
+    if (objc_getAssociatedObject(vc, &kEntryKey)) return;
+    objc_setAssociatedObject(vc, &kEntryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    @try {
+        UIView *v = vc.view;
+        if (!v) return;
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        [b setTitle:@"AI 模型设置" forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+        b.backgroundColor = [UIColor tertiarySystemFillColor];
+        b.layer.cornerRadius = 15;
+        b.contentEdgeInsets = UIEdgeInsetsMake(7, 14, 7, 14);
+        [b sizeToFit];
+        CGRect r = b.frame;
+        r.origin.x = v.bounds.size.width - r.size.width - 14;
+        r.origin.y = v.safeAreaInsets.top + 8;
+        b.frame = r;
+        b.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
+        [b addTarget:[DokaProxy shared] action:@selector(openSettings)
+            forControlEvents:UIControlEventTouchUpInside];
+        [v addSubview:b];
+        [v bringSubviewToFront:b];
+        dk_log(@"我的页入口已挂载: %@", NSStringFromClass([vc class]));
+    } @catch (NSException *ex) {
+        dk_log(@"挂入口异常 %@", ex.reason);
+    }
+}
+
+static UIViewController *dk_findMine(UIViewController *top) {
+    if (!top) return nil;
+    @try {
+        if ([NSStringFromClass([top class]) containsString:@"MineView"]) return top;
+        if (top.presentedViewController) {
+            UIViewController *r = dk_findMine(top.presentedViewController);
+            if (r) return r;
+        }
+        for (UIViewController *c in top.childViewControllers) {
+            UIViewController *r = dk_findMine(c);
+            if (r) return r;
+        }
+    } @catch (__unused NSException *e) { }
+    return nil;
+}
+
+static void dk_pollMine(int ticks) {
+    @try {
+        if (gStep < 20) gStep = 20;
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+            if (![s isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)s).windows) {
+                UIViewController *mine = dk_findMine(w.rootViewController);
+                if (mine) { dk_attachPill(mine); return; }
+            }
+        }
+    } @catch (__unused NSException *e) { }
+    if (ticks < 200) {  // 最多 5 分钟，之后停
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ dk_pollMine(ticks + 1); });
+    }
+}
+
+@implementation DokaProxy
++ (instancetype)shared {
+    static DokaProxy *p; static dispatch_once_t o;
+    dispatch_once(&o, ^{ p = [DokaProxy new]; }); return p;
+}
+- (void)openSettings {
+    @try {
+        UIViewController *vc = nil;
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+            if (![s isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)s).windows)
+                if (w.isKeyWindow) { vc = w.rootViewController; break; }
+        }
+        if (!vc) return;
+        while (vc.presentedViewController) vc = vc.presentedViewController;
+        UINavigationController *nav = [[UINavigationController alloc]
+            initWithRootViewController:[DokaSettingsVC new]];
+        nav.modalPresentationStyle = UIModalPresentationPageSheet;
+        [vc presentViewController:nav animated:YES completion:nil];
+    } @catch (NSException *ex) { dk_log(@"openSettings 异常 %@", ex.reason); }
+}
+@end
+
+// ================= 模型列表抽屉 =================
 @interface DokaModelSheet : UIViewController <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong) NSArray<NSString *> *models;
 @property (nonatomic, copy) void (^onPick)(NSString *);
@@ -769,10 +890,13 @@ static void dk_installWebHooks(void) {
 }
 @end
 
+// ================= 设置页 =================
 @interface DokaSettingsVC : UIViewController <UITextFieldDelegate>
 @property (nonatomic, strong) UITextField *base, *key, *model;
 @property (nonatomic, strong) UITextView *prompt;
 @property (nonatomic, strong) UILabel *status;
+@property (nonatomic, strong) UISwitch *netSwitch;
+@property (nonatomic, strong) UILabel *netLabel;
 @end
 
 @implementation DokaSettingsVC
@@ -835,12 +959,26 @@ static void dk_installWebHooks(void) {
     self.prompt.translatesAutoresizingMaskIntoConstraints = NO;
     [self.prompt.heightAnchor constraintEqualToConstant:180].active = YES;
 
-    self.status = [self label:(gSafeMode ? @"⚠️ 安全模式：上次启动可能崩溃，拦截已关闭"
-                                        : @"未测试")];
+    // 拦截开关行
+    self.netSwitch = [[UISwitch alloc] init];
+    [self.netSwitch setOn:netHookEnabled() animated:NO];
+    [self.netSwitch addTarget:self action:@selector(netSwitchChanged:)
+               forControlEvents:UIControlEventValueChanged];
+    self.netLabel = [self label:@"拦截增强（改完后彻底重启 App 生效）"];
+
+    self.status = [self label:@"未测试"];
 
     UIScrollView *sv = [[UIScrollView alloc] init];
     sv.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:sv];
+
+    UIView *netSpacer = [[UIView alloc] init];
+    UIStackView *netRow = [[UIStackView alloc]
+        initWithArrangedSubviews:@[self.netLabel, netSpacer, self.netSwitch]];
+    netRow.axis = UILayoutConstraintAxisHorizontal;
+    netRow.spacing = 8;
+    netRow.translatesAutoresizingMaskIntoConstraints = NO;
+
     UIStackView *st = [[UIStackView alloc] initWithArrangedSubviews:@[
         [self label:@"接口地址（OpenAI 兼容，含 /v1）"], self.base,
         [self label:@"API Key"], self.key,
@@ -849,6 +987,8 @@ static void dk_installWebHooks(void) {
         [self button:@"恢复默认提示词" action:@selector(resetPrompt)],
         [self button:@"测试连接" action:@selector(test)],
         [self button:@"保存" action:@selector(save)],
+        [self label:@"拦截增强：拦截 App 自己的构图请求并转发给你的模型。"
+                   "关闭时 App 行为同原版（构图会报域名错误）。"], netRow,
         [self button:@"查看拦截日志" action:@selector(showLog)],
         self.status]];
     st.axis = UILayoutConstraintAxisVertical;
@@ -875,6 +1015,14 @@ static void dk_installWebHooks(void) {
 
 - (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
 
+- (void)netSwitchChanged:(UISwitch *)s {
+    [[NSUserDefaults standardUserDefaults] setBool:s.on forKey:KNetHook];
+    dk_log(@"拦截开关 → %@", s.on ? @"开" : @"关");
+    self.status.text = s.on ? @"已开启，彻底关闭 App（上划划掉）再打开生效"
+                            : @"已关闭，彻底重启 App 生效";
+    self.status.textColor = [UIColor systemOrangeColor];
+}
+
 - (void)save {
     setCfg(KBase, [self.base.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]);
     setCfg(KKey, self.key.text);
@@ -892,10 +1040,11 @@ static void dk_installWebHooks(void) {
 }
 
 - (void)showLog {
-    NSString *s = [NSString stringWithContentsOfFile:dk_logPath() encoding:NSUTF8StringEncoding error:nil];
+    NSString *s = [NSString stringWithContentsOfFile:dk_logPath()
+                                            encoding:NSUTF8StringEncoding error:nil];
     if (!s.length) s = @"（还没有日志）";
-    if (s.length > 1800) s = [s substringFromIndex:s.length - 1800];
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"拦截日志"
+    if (s.length > 2400) s = [s substringFromIndex:s.length - 2400];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"拦截日志（末尾）"
         message:s preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:a animated:YES completion:nil];
@@ -945,105 +1094,62 @@ static void dk_installWebHooks(void) {
 - (BOOL)textFieldShouldReturn:(UITextField *)f { [f resignFirstResponder]; return YES; }
 @end
 
-// ================= 入口 =================
-@interface DokaProxy : NSObject
-+ (instancetype)shared;
-- (void)openSettings;
-@end
-
-@implementation DokaProxy
-+ (instancetype)shared {
-    static DokaProxy *p; static dispatch_once_t o;
-    dispatch_once(&o, ^{ p = [DokaProxy new]; }); return p;
-}
-- (void)openSettings {
+// ================= 启动 =================
+static BOOL dk_checkSafeMode(void) {
     @try {
-        UIViewController *vc = nil;
-        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-            if (![s isKindOfClass:[UIWindowScene class]]) continue;
-            for (UIWindow *w in ((UIWindowScene *)s).windows)
-                if (w.isKeyWindow) { vc = w.rootViewController; break; }
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if ([fm fileExistsAtPath:dk_markerPath()]) {
+            // 上次启动 8 秒内死了 → 崩溃循环保护
+            [fm removeItemAtPath:dk_markerPath() error:nil];
+            [[NSUserDefaults standardUserDefaults] setBool:NO forKey:KNetHook];
+            dk_log(@"!!! 安全模式：上次启动疑似崩溃，已自动关闭拦截增强 !!!");
+            return YES;
         }
-        if (!vc) return;
-        while (vc.presentedViewController) vc = vc.presentedViewController;
-        UINavigationController *nav = [[UINavigationController alloc]
-            initWithRootViewController:[DokaSettingsVC new]];
-        nav.modalPresentationStyle = UIModalPresentationPageSheet;
-        [vc presentViewController:nav animated:YES completion:nil];
-    } @catch (NSException *ex) { dk_log(@"openSettings 异常 %@", ex.reason); }
-}
-@end
-
-// 全局 hook UIViewController.viewDidAppear:（系统类，方法表可写，安全）
-// 绝不对 Swift 类做 class_addMethod
-static char kEntryKey;
-
-@interface UIViewController (DokaEntry) @end
-@implementation UIViewController (DokaEntry)
-
-- (void)dk_viewDidAppear:(BOOL)animated {
-    [self dk_viewDidAppear:animated];
-    @try {
-        NSString *cn = NSStringFromClass([self class]);
-        if ([cn containsString:@"MineViewController"]) {
-            if (objc_getAssociatedObject(self, &kEntryKey)) return;
-            objc_setAssociatedObject(self, &kEntryKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            [self dk_addEntryButton];
-            dk_log(@"我的页入口已添加: %@", cn);
-        }
-    } @catch (NSException *ex) { dk_log(@"entry 异常 %@", ex.reason); }
-}
-
-- (void)dk_addEntryButton {
-    UIView *v = self.view;
-    if (!v) return;
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    [b setTitle:@"AI 模型设置" forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
-    b.backgroundColor = [UIColor tertiarySystemFillColor];
-    b.layer.cornerRadius = 15;
-    b.contentEdgeInsets = UIEdgeInsetsMake(7, 14, 7, 14);
-    [b sizeToFit];
-    // 用 frame + autoresizing，不建约束，避免约束冲突崩溃
-    CGFloat safeTop = v.safeAreaInsets.top;
-    CGRect r = b.frame;
-    r.origin.x = v.bounds.size.width - r.size.width - 14;
-    r.origin.y = safeTop + 8;
-    b.frame = r;
-    b.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
-    [b addTarget:[DokaProxy shared] action:@selector(openSettings)
-        forControlEvents:UIControlEventTouchUpInside];
-    [v addSubview:b];
-    [v bringSubviewToFront:b];
-}
-@end
-
-static void dk_installEntryHook(void) {
-    dk_swz([UIViewController class], @selector(viewDidAppear:), @selector(dk_viewDidAppear:), NO);
+        [[NSData data] writeToFile:dk_markerPath() atomically:NO];
+        return NO;
+    } @catch (NSException *e) {
+        return NO;
+    }
 }
 
 __attribute__((constructor))
 static void doka_init(void) {
+    gStep = 0;
     @try {
-        gSafeMode = dk_checkSafeMode();
-        if (gSafeMode) {
-            dk_log(@"==== 安全模式：跳过全部 hook（上次启动未完成，疑似崩溃）====");
-            return;
-        }
-        dk_log(@"==== doka-tweak v3 loaded ====");
-        [NSURLProtocol registerClass:[DokaProtocol class]];
-        dk_installSessionHooks();
-        dk_installWebHooks();
-        dk_installEntryHook();
-        gHooked = YES;
+        gLogFd = open([dk_logPath() UTF8String], O_WRONLY | O_CREAT | O_APPEND, 0644);
+        dk_installCrashHandlers();
+        NSSetUncaughtExceptionHandler(dk_uncaught);
+        const char *boot = "\n==== doka-tweak v4 boot ====\n";
+        dk_write_raw(boot, strlen(boot));
+    } @catch (__unused NSException *e) { }
 
-        // 跑过 8 秒就算启动成功，清掉 pending 标记
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+    @try {
+        BOOL safe = dk_checkSafeMode();
+
+        gStep = 1;
+        [NSURLProtocol registerClass:[DokaProtocol class]];
+        dk_log(@"step1 ok: NSURLProtocol 已注册（sharedSession/NSURLConnection 通路）");
+
+        if (safe) {
+            dk_log(@"安全模式：跳过拦截增强 hook");
+        } else if (netHookEnabled()) {
+            dk_installNetHooks();
+        } else {
+            dk_log(@"拦截增强未开启（默认）。在设置页打开后重启生效");
+        }
+
+        gStep = 10;
+        dk_log(@"初始化完成，等主线程");
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ dk_pollMine(0); });
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             @try {
+                gStep = 30;
                 [[NSFileManager defaultManager] removeItemAtPath:dk_markerPath() error:nil];
-                [[NSData data] writeToFile:dk_okPath() atomically:NO];
-                dk_log(@"启动成功，已清除崩溃标记");
+                dk_log(@"启动满 8 秒：清除崩溃标记（启动成功）");
             } @catch (__unused NSException *e) { }
         });
     } @catch (NSException *ex) {
