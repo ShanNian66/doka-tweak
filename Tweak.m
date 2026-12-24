@@ -709,6 +709,8 @@ static void dk_installNetHooks(void) {
 @interface DokaProxy : NSObject
 + (instancetype)shared;
 - (void)openSettings;
+- (void)onThreeFingerTap:(UIGestureRecognizer *)g;
+- (void)onPanPill:(UIPanGestureRecognizer *)g;
 @end
 
 static char kEntryKey;
@@ -783,6 +785,317 @@ static void dk_pollUI(int ticks) {
                        dispatch_get_main_queue(), ^{ dk_pollUI(ticks + 1); });
     }
 }
+
+// ================= 模型列表抽屉 =================
+@interface DokaModelSheet : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) NSArray<NSString *> *models;
+@property (nonatomic, copy) void (^onPick)(NSString *);
+@property (nonatomic, strong) UITableView *table;
+@property (nonatomic, strong) UIActivityIndicatorView *spin;
+@end
+
+@implementation DokaModelSheet
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+    UILabel *title = [[UILabel alloc] init];
+    title.text = @"选择模型";
+    title.font = [UIFont boldSystemFontOfSize:17];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:title];
+
+    UIButton *refresh = [UIButton buttonWithType:UIButtonTypeSystem];
+    [refresh setTitle:@"刷新" forState:UIControlStateNormal];
+    refresh.translatesAutoresizingMaskIntoConstraints = NO;
+    [refresh addTarget:self action:@selector(reload) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:refresh];
+
+    self.table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+    self.table.dataSource = self;
+    self.table.delegate = self;
+    self.table.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.table];
+
+    self.spin = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    self.spin.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.spin];
+
+    UILayoutGuide *g = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [title.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:16],
+        [title.topAnchor constraintEqualToAnchor:g.topAnchor constant:16],
+        [refresh.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-16],
+        [refresh.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [self.table.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:12],
+        [self.table.leadingAnchor constraintEqualToAnchor:g.leadingAnchor],
+        [self.table.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
+        [self.table.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
+        [self.spin.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [self.spin.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+    ]];
+    if (!self.models.count) [self reload];
+}
+
+- (void)reload {
+    [self.spin startAnimating];
+    NSString *base = cfg(KBase), *key = cfg(KKey);
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:[base stringByAppendingString:@"/models"]]];
+    [r setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
+    r.timeoutInterval = 20;
+    void (^done)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *resp, NSError *e) {
+        NSMutableArray *ids = [NSMutableArray array];
+        if (d) {
+            id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+            id list = obj[@"data"] ?: obj[@"models"] ?: obj;
+            if ([list isKindOfClass:[NSArray class]]) {
+                for (id m in list) {
+                    NSString *s = [m isKindOfClass:[NSString class]] ? m : (m[@"id"] ?: m[@"name"]);
+                    if ([s isKindOfClass:[NSString class]] && s.length) [ids addObject:s];
+                }
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.spin stopAnimating];
+            self.models = ids;
+            [self.table reloadData];
+            if (!ids.count) {
+                UIAlertController *a = [UIAlertController alertControllerWithTitle:@"获取失败"
+                    message:(e ? e.localizedDescription : @"检查接口地址 / Key，或手动填写模型名")
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                [self presentViewController:a animated:YES completion:nil];
+            }
+        });
+    };
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:done] resume];
+}
+
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)s { return self.models.count; }
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip {
+    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"m"];
+    c.textLabel.text = self.models[ip.row];
+    c.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return c;
+}
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    if (self.onPick) self.onPick(self.models[ip.row]);
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+@end
+
+// ================= 设置页 =================
+@interface DokaSettingsVC : UIViewController <UITextFieldDelegate>
+@property (nonatomic, strong) UITextField *base, *key, *model;
+@property (nonatomic, strong) UITextView *prompt;
+@property (nonatomic, strong) UILabel *status;
+@property (nonatomic, strong) UISwitch *netSwitch;
+@property (nonatomic, strong) UILabel *netLabel;
+@end
+
+@implementation DokaSettingsVC
+
+- (UITextField *)field:(NSString *)ph secure:(BOOL)secure {
+    UITextField *f = [[UITextField alloc] init];
+    f.placeholder = ph;
+    f.borderStyle = UITextBorderStyleRoundedRect;
+    f.secureTextEntry = secure;
+    f.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    f.autocorrectionType = UITextAutocorrectionTypeNo;
+    f.font = [UIFont systemFontOfSize:14];
+    f.translatesAutoresizingMaskIntoConstraints = NO;
+    f.delegate = self;
+    return f;
+}
+- (UILabel *)label:(NSString *)t {
+    UILabel *l = [[UILabel alloc] init];
+    l.text = t;
+    l.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    l.textColor = [UIColor secondaryLabelColor];
+    l.numberOfLines = 0;
+    l.translatesAutoresizingMaskIntoConstraints = NO;
+    return l;
+}
+- (UIButton *)button:(NSString *)t action:(SEL)a {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:t forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    b.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    b.layer.cornerRadius = 10;
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    [b addTarget:self action:a forControlEvents:UIControlEventTouchUpInside];
+    [b.heightAnchor constraintEqualToConstant:44].active = YES;
+    return b;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"AI 模型设置";
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+
+    self.base = [self field:@"https://api.example.com/v1" secure:NO];
+    self.base.text = cfg(KBase);
+    self.key = [self field:@"sk-..." secure:YES];
+    self.key.text = cfg(KKey);
+    self.model = [self field:@"模型名" secure:NO];
+    self.model.text = cfg(KModel);
+    UIButton *pick = [self button:@"选" action:@selector(pickModel)];
+    [pick.widthAnchor constraintEqualToConstant:44].active = YES;
+    self.model.rightView = pick;
+    self.model.rightViewMode = UITextFieldViewModeAlways;
+
+    self.prompt = [[UITextView alloc] init];
+    self.prompt.font = [UIFont systemFontOfSize:12];
+    self.prompt.layer.borderColor = [UIColor separatorColor].CGColor;
+    self.prompt.layer.borderWidth = 1;
+    self.prompt.layer.cornerRadius = 8;
+    self.prompt.text = cfg(KPrompt).length ? cfg(KPrompt) : kDefaultPrompt;
+    self.prompt.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.prompt.heightAnchor constraintEqualToConstant:180].active = YES;
+
+    // 拦截开关行
+    self.netSwitch = [[UISwitch alloc] init];
+    [self.netSwitch setOn:netHookEnabled() animated:NO];
+    [self.netSwitch addTarget:self action:@selector(netSwitchChanged:)
+               forControlEvents:UIControlEventValueChanged];
+    self.netLabel = [self label:@"拦截增强（改完后彻底重启 App 生效）"];
+
+    self.status = [self label:@"未测试"];
+
+    UIScrollView *sv = [[UIScrollView alloc] init];
+    sv.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:sv];
+
+    UIView *netSpacer = [[UIView alloc] init];
+    UIStackView *netRow = [[UIStackView alloc]
+        initWithArrangedSubviews:@[self.netLabel, netSpacer, self.netSwitch]];
+    netRow.axis = UILayoutConstraintAxisHorizontal;
+    netRow.spacing = 8;
+    netRow.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIStackView *st = [[UIStackView alloc] initWithArrangedSubviews:@[
+        [self label:@"接口地址（OpenAI 兼容，含 /v1）"], self.base,
+        [self label:@"API Key"], self.key,
+        [self label:@"模型（点右侧「选」拉取列表）"], self.model,
+        [self label:@"系统提示词（按 Bob 契约输出 JSON）"], self.prompt,
+        [self button:@"恢复默认提示词" action:@selector(resetPrompt)],
+        [self button:@"测试连接" action:@selector(test)],
+        [self button:@"保存" action:@selector(save)],
+        [self label:@"拦截增强：拦截 App 自己的构图请求并转发给你的模型。"
+                   "关闭时 App 行为同原版（构图会报域名错误）。"], netRow,
+        [self button:@"隐藏 / 显示 悬浮球" action:@selector(togglePill)],
+        [self button:@"查看拦截日志" action:@selector(showLog)],
+        self.status]];
+    st.axis = UILayoutConstraintAxisVertical;
+    st.spacing = 10;
+    st.translatesAutoresizingMaskIntoConstraints = NO;
+    [sv addSubview:st];
+
+    UILayoutGuide *g = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [sv.leadingAnchor constraintEqualToAnchor:g.leadingAnchor],
+        [sv.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
+        [sv.topAnchor constraintEqualToAnchor:g.topAnchor],
+        [sv.bottomAnchor constraintEqualToAnchor:g.bottomAnchor],
+        [st.leadingAnchor constraintEqualToAnchor:sv.leadingAnchor constant:16],
+        [st.trailingAnchor constraintEqualToAnchor:sv.trailingAnchor constant:-16],
+        [st.topAnchor constraintEqualToAnchor:sv.topAnchor constant:16],
+        [st.bottomAnchor constraintEqualToAnchor:sv.bottomAnchor constant:-24],
+        [st.widthAnchor constraintEqualToAnchor:sv.widthAnchor constant:-32],
+    ]];
+
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(close)];
+}
+
+- (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
+
+- (void)netSwitchChanged:(UISwitch *)s {
+    [[NSUserDefaults standardUserDefaults] setBool:s.on forKey:KNetHook];
+    dk_log(@"拦截开关 → %@", s.on ? @"开" : @"关");
+    self.status.text = s.on ? @"已开启，彻底关闭 App（上划划掉）再打开生效"
+                            : @"已关闭，彻底重启 App 生效";
+    self.status.textColor = [UIColor systemOrangeColor];
+}
+
+- (void)save {
+    setCfg(KBase, [self.base.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]);
+    setCfg(KKey, self.key.text);
+    setCfg(KModel, self.model.text);
+    setCfg(KPrompt, self.prompt.text);
+    self.status.text = @"已保存";
+    self.status.textColor = [UIColor systemGreenColor];
+}
+
+- (void)resetPrompt {
+    self.prompt.text = kDefaultPrompt;
+    setCfg(KPrompt, kDefaultPrompt);
+    self.status.text = @"已恢复默认提示词";
+    self.status.textColor = [UIColor systemGreenColor];
+}
+
+- (void)togglePill {
+    BOOL h = !pillHidden();
+    [[NSUserDefaults standardUserDefaults] setBool:h forKey:KPillHidden];
+    dk_installPill();
+    self.status.text = h ? @"悬浮球已隐藏（三指三击仍可打开设置）" : @"悬浮球已显示";
+    self.status.textColor = [UIColor systemGreenColor];
+}
+
+- (void)showLog {
+    NSString *s = [NSString stringWithContentsOfFile:dk_logPath()
+                                            encoding:NSUTF8StringEncoding error:nil];
+    if (!s.length) s = @"（还没有日志）";
+    if (s.length > 2400) s = [s substringFromIndex:s.length - 2400];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"拦截日志（末尾）"
+        message:s preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)pickModel {
+    DokaModelSheet *s = [[DokaModelSheet alloc] init];
+    s.onPick = ^(NSString *m) { self.model.text = m; };
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:s];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)test {
+    [self save];
+    self.status.text = @"测试中…";
+    self.status.textColor = [UIColor secondaryLabelColor];
+    NSString *base = cfg(KBase), *key = cfg(KKey), *model = cfg(KModel);
+    NSDictionary *payload = @{@"model": model,
+        @"messages": @[@{@"role": @"user", @"content": @"回复 OK"}],
+        @"max_tokens": @8};
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:[base stringByAppendingString:@"/chat/completions"]]];
+    r.HTTPMethod = @"POST";
+    r.timeoutInterval = 30;
+    [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [r setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
+    r.HTTPBody = jsonData(payload);
+    NSDate *t0 = [NSDate date];
+    void (^done)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *resp, NSError *e) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSTimeInterval ms = [[NSDate date] timeIntervalSinceDate:t0] * 1000;
+            if (e) {
+                self.status.text = [NSString stringWithFormat:@"失败：%@", e.localizedDescription];
+                self.status.textColor = [UIColor systemRedColor];
+            } else {
+                id o = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+                NSString *c = o[@"choices"][0][@"message"][@"content"] ?: @"(空)";
+                self.status.text = [NSString stringWithFormat:@"成功 %.0fms：%@", ms, c];
+                self.status.textColor = [UIColor systemGreenColor];
+            }
+        });
+    };
+    [[[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:done] resume];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)f { [f resignFirstResponder]; return YES; }
+@end
 
 @implementation DokaProxy
 + (instancetype)shared {
