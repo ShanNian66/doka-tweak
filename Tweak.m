@@ -338,6 +338,20 @@ static NSString *pickEnum(id v, NSArray *allowed, NSString *def) {
             if ([a caseInsensitiveCompare:v] == NSOrderedSame) return a;
     return def;
 }
+// 归一化坐标下，取景框与画面同比例 ⇔ width == height
+static NSDictionary *squareRect(NSDictionary *r, NSDictionary *subject) {
+    double x = [r[@"x"] doubleValue], y = [r[@"y"] doubleValue];
+    double w = [r[@"width"] doubleValue], h = [r[@"height"] doubleValue];
+    if (w <= 0 || h <= 0) return r;
+    double sz = sqrt(w * h);
+    sz = MAX(0.05, MIN(1.0, sz));
+    double cx = x + w / 2, cy = y + h / 2;
+    x = cx - sz / 2; y = cy - sz / 2;
+    x = MAX(0.0, MIN(1.0 - sz, x));
+    y = MAX(0.0, MIN(1.0 - sz, y));
+    return @{@"x": @(x), @"y": @(y), @"width": @(sz), @"height": @(sz)};
+}
+
 static NSDictionary *normRect(id r) {
     double x = 0.1, y = 0.05, w = 0.8, h = 0.9;
     if ([r isKindOfClass:[NSDictionary class]]) {
@@ -379,8 +393,9 @@ static NSDictionary *normalizePlan(id p, NSInteger idx, NSString *dist, NSString
     o[@"planID"] = planID;
     o[@"displayRank"] = @(idx + 1);
     o[@"recommendationRank"] = @(idx + 1);
-    o[@"cropRect"] = normRect(p[@"cropRect"] ?: p[@"crop_rect"]);
-    o[@"subjectRect"] = normRect(p[@"subjectRect"] ?: p[@"subject_rect"] ?: p[@"cropRect"]);
+    NSDictionary *subj = normRect(p[@"subjectRect"] ?: p[@"subject_rect"] ?: p[@"cropRect"]);
+    o[@"cropRect"] = squareRect(normRect(p[@"cropRect"] ?: p[@"crop_rect"]), subj);
+    o[@"subjectRect"] = subj;
     o[@"shotSize"] = shot;
     o[@"placement"] = place;
     o[@"pose"] = pose;
@@ -661,7 +676,12 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
             envelope[@"iat"] = @(nowMs);
             envelope[@"exp"] = @(nowMs + 300000);
             envelope[@"filterInputCandidateID"] = @"";
-            envelope[@"observedPosture"] = @"standing";
+            NSString *posture = @"standing";
+            if (out.count) {
+                NSString *pp = ((NSDictionary *)out[0])[@"pose"];
+                if ([pp isKindOfClass:[NSString class]] && pp.length) posture = pp;
+            }
+            envelope[@"observedPosture"] = posture;
             envelope[@"outlineURL"] = envelope[@"referenceURL"];
             envelope[@"pixelWidth"] = @(gShotW);
             envelope[@"pixelHeight"] = @(gShotH);
