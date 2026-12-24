@@ -138,6 +138,10 @@ static NSString *cfgOr(NSString *k, NSString *def) {
     return v.length ? v : def;
 }
 static NSString *const KForceLocal = @"dk_force_local";
+static NSString *const KVariant    = @"dk_variant";
+static NSInteger variant(void) {
+    return [[NSUserDefaults standardUserDefaults] integerForKey:KVariant];
+}
 
 // 把构图引擎切到本地（AIComposeEngineMode = cloud | local）
 static void dk_applyEngineMode(void) {
@@ -754,6 +758,12 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
                     }
                 }
             } @catch (NSException *ex) { dk_log(@"resp override 异常 %@", ex.reason); }
+
+            NSInteger vv = variant();
+            if (vv == 1)      envelope = [@{@"data": envelope} mutableCopy];
+            else if (vv == 2) envelope = [@{@"payload": envelope} mutableCopy];
+            else if (vv == 3) envelope = [@{@"code": @0, @"message": @"ok", @"data": envelope} mutableCopy];
+            if (vv) dk_log(@"compose: 使用响应变体 %ld", (long)vv);
 
             NSData *dbg = jsonData(envelope);
             NSString *dstr = [[NSString alloc] initWithData:dbg encoding:NSUTF8StringEncoding];
@@ -1599,6 +1609,7 @@ static void dk_pollUI(int ticks) {
         [self button:@"保存" action:@selector(save)],
         [self label:@"拦截增强：拦截 App 自己的构图请求并转发给你的模型。"
                    "关闭时 App 行为同原版（构图会报域名错误）。"], netRow,
+        [self button:@"切换响应变体" action:@selector(cycleVariant)],
         [self button:@"导出 App 内部状态" action:@selector(dumpState)],
         [self button:@"隐藏 / 显示 悬浮球" action:@selector(togglePill)],
         [self button:@"查看拦截日志" action:@selector(showLog)],
@@ -1732,6 +1743,15 @@ static void dk_pollUI(int ticks) {
     dk_log(@"强制本地引擎 → %@", s.on ? @"开" : @"关");
     self.status.text = s.on ? @"已开启本地引擎，彻底划掉 App 再打开"
                             : @"已关闭，彻底划掉 App 再打开";
+    self.status.textColor = [UIColor systemOrangeColor];
+}
+
+- (void)cycleVariant {
+    NSInteger v = (variant() + 1) % 4;
+    [[NSUserDefaults standardUserDefaults] setInteger:v forKey:KVariant];
+    NSArray *names = @[@"A 标准（裸对象）", @"B 包 data", @"C 包 payload", @"D 包 code+data"];
+    dk_log(@"响应变体 → %ld", (long)v);
+    self.status.text = [NSString stringWithFormat:@"响应变体：%@", names[v]];
     self.status.textColor = [UIColor systemOrangeColor];
 }
 
