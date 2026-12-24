@@ -826,6 +826,11 @@ static id stubFor(NSString *path) {
             @"before_image_url_en": @""
         };
         NSInteger cv = [[NSUserDefaults standardUserDefaults] integerForKey:@"dk_cfgvariant"];
+        if ([[NSUserDefaults standardUserDefaults] boolForKey:@"dk_autocfg"]) {
+            static NSInteger seq = 0;
+            cv = (seq++) % 4;
+            dk_log(@"cfg: 自动变体 %ld", (long)cv);
+        }
         if (cv == 1) return @{@"data": cfgb};
         if (cv == 2) return @{@"code": @0, @"data": cfgb};
         if (cv == 3) return @{@"config": cfgb};
@@ -1639,6 +1644,7 @@ static void dk_pollUI(int ticks) {
                    "关闭时 App 行为同原版（构图会报域名错误）。"], netRow,
         [self button:@"切换响应变体" action:@selector(cycleVariant)],
         [self button:@"切换配置响应变体" action:@selector(cycleCfgVariant)],
+        [self button:@"自动搜索配置变体（开/关）" action:@selector(toggleAutoCfg)],
         [self button:@"导出 App 内部状态" action:@selector(dumpState)],
         [self button:@"隐藏 / 显示 悬浮球" action:@selector(togglePill)],
         [self button:@"查看拦截日志" action:@selector(showLog)],
@@ -1772,6 +1778,15 @@ static void dk_pollUI(int ticks) {
     dk_log(@"强制本地引擎 → %@", s.on ? @"开" : @"关");
     self.status.text = s.on ? @"已开启本地引擎，彻底划掉 App 再打开"
                             : @"已关闭，彻底划掉 App 再打开";
+    self.status.textColor = [UIColor systemOrangeColor];
+}
+
+- (void)toggleAutoCfg {
+    BOOL on = ![[NSUserDefaults standardUserDefaults] boolForKey:@"dk_autocfg"];
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:@"dk_autocfg"];
+    dk_log(@"自动搜索配置变体 → %@", on ? @"开" : @"关");
+    self.status.text = on ? @"自动搜索已开：保持相机在构图界面约 1 分钟"
+                          : @"自动搜索已关";
     self.status.textColor = [UIColor systemOrangeColor];
 }
 
