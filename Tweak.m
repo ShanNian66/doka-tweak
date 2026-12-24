@@ -255,7 +255,7 @@ static NSData *jsonData(id o) {
 static NSHTTPURLResponse *resp200(NSURLRequest *req, NSString *ctype) {
     return [[NSHTTPURLResponse alloc] initWithURL:req.URL statusCode:200
                                       HTTPVersion:@"HTTP/1.1"
-                                     headerFields:@{@"Content-Type": ctype ?: @"application/json"}];
+                                     headerFields:@{@"Content-Type": ctype ?: @"application/json; charset=utf-8"}];
 }
 static void send(NSURLRequest *req, id obj, void (^cb)(NSData *, NSURLResponse *, NSError *)) {
     NSData *d = jsonData(obj) ?: [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
@@ -500,15 +500,30 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
     }
 
     NSData *img = f[@"__image"];
+
+    // 打印客户端发来的全部字段（图片除外），用来反推契约
+    if (f) {
+        NSMutableArray *kv = [NSMutableArray array];
+        for (NSString *k in f) {
+            if ([k isEqualToString:@"__image"]) continue;
+            id v = f[k];
+            NSString *sv = [v isKindOfClass:[NSString class]] ? v : [v description];
+            if (sv.length > 120) sv = [sv substringToIndex:120];
+            [kv addObject:[NSString stringWithFormat:@"%@=%@", k, sv]];
+        }
+        dk_log(@"compose: 请求字段 >>> %@", [kv componentsJoinedByString:@" | "]);
+    }
+
     NSString *base = cfg(KBase), *key = cfg(KKey), *model = cfg(KModel);
-    NSString *requestID = f[@"request_id"] ?: [[NSUUID UUID] UUIDString];
+    NSString *requestID = f[@"request_id"] ?: f[@"requestID"] ?: [[NSUUID UUID] UUIDString];
+    NSString *reqProto = f[@"protocol_version"] ?: f[@"protocolVersion"];
 
     dk_log(@"compose: img=%luB base=%@ model=%@",
            (unsigned long)img.length, base.length ? @"set" : @"EMPTY",
            model.length ? model : @"EMPTY");
 
     NSMutableDictionary *envelope = [@{
-        @"protocolVersion": @"bob-2",
+        @"protocolVersion": reqProto.length ? reqProto : @"bob-2",
         @"requestID": requestID,
         @"algorithmVersion": @"2.2.36",
         @"policyVersion": @"bob-core-p0-v17",
@@ -661,6 +676,10 @@ static void handleCompose(NSURLRequest *req, void (^cb)(NSData *, NSURLResponse 
             envelope[@"headHeight"] = @(sh * 0.16);
             envelope[@"bodyRegion"] = sub ?: @{@"x": @0.3, @"y": @0.1,
                                                @"width": @0.4, @"height": @0.8};
+            NSData *dbg = jsonData(envelope);
+            NSString *dstr = [[NSString alloc] initWithData:dbg encoding:NSUTF8StringEncoding];
+            if (dstr.length > 900) dstr = [dstr substringToIndex:900];
+            dk_log(@"compose: 响应体 >>> %@", dstr);
             dk_log(@"compose: ✓ decision=%@ plans=%lu（模型自报 decision=%@，plans=%lu）",
                    decision, (unsigned long)out.count,
                    o[@"decision"] ?: @"无", (unsigned long)plans.count);
