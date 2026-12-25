@@ -1048,9 +1048,25 @@ static NSData *dk_readBody(NSURLRequest *req) {
             //               模式 1=200 空 JSON {}（用于暴露客户端期望的响应类型）
             if ([path hasSuffix:@"/v2"] || [path containsString:@"/ai_camera/v2"]) {
                 NSData *rb = dk_readBody(req);
-                NSString *rt = [[NSString alloc] initWithData:rb encoding:NSUTF8StringEncoding] ?: @"";
-                dk_log(@"[V2] 请求体 %luB >>> %@", (unsigned long)rb.length,
-                       rt.length > 600 ? [rt substringToIndex:600] : rt);
+                dk_log(@"[V2] 请求体 %luB", (unsigned long)rb.length);
+                // 解析 multipart 文本字段（图片部分是二进制，跳过）
+                @try {
+                    NSDictionary *ff = parseMultipart(rb, req.allHTTPHeaderFields[@"Content-Type"]);
+                    if (ff) {
+                        NSMutableArray *kv = [NSMutableArray array];
+                        for (NSString *k in ff) {
+                            if ([k isEqualToString:@"__image"]) continue;
+                            id v = ff[k];
+                            NSString *sv = [v isKindOfClass:[NSString class]] ? v : [v description];
+                            if (sv.length > 90) sv = [sv substringToIndex:90];
+                            [kv addObject:[NSString stringWithFormat:@"%@=%@", k, sv]];
+                        }
+                        dk_log(@"[V2] 字段(%lu) >>> %@",
+                               (unsigned long)ff.count, [kv componentsJoinedByString:@" | "]);
+                    } else {
+                        dk_log(@"[V2] multipart 解析失败");
+                    }
+                } @catch (NSException *e) { dk_log(@"[V2] 解析异常 %@", e.reason); }
                 NSInteger vm = [[NSUserDefaults standardUserDefaults] integerForKey:@"dk_v2mode"];
                 dk_log(@"[V2] 响应模式 = %ld", (long)vm);
                 if (vm == 1) sendEmpty(req, cb);
