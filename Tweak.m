@@ -1514,7 +1514,7 @@ static void dk_pollUI(int ticks) {
 #define DK_ZZCAMERA_IVARSIZE     10040
 
 static void *dk_scan_fn = NULL;
-static void *dk_zzcamera_weak = NULL;
+static __weak id dk_zzcamera_ref = nil;   // ARC 弱引用：控制器释放后自动置 nil
 
 static inline intptr_t dk_slide(void) {
     return (intptr_t)_dyld_get_image_vmaddr_slide(0);
@@ -1544,9 +1544,9 @@ static BOOL dk_is_zzcamera(void *p) {
 // 捕获实例：swizzle -[ZZCameraController viewDidLoad]
 static void (*dk_orig_vdl)(id, SEL) = NULL;
 static void dk_repl_vdl(id self, SEL _cmd) {
-    if (!dk_zzcamera_weak) {
-        dk_zzcamera_weak = (__bridge void *)self;
-        dk_log(@"[LOCAL] 捕获 ZZCameraController %p", dk_zzcamera_weak);
+    if (!dk_zzcamera_ref) {
+        dk_zzcamera_ref = self;
+        dk_log(@"[LOCAL] 捕获 ZZCameraController %p", (__bridge void *)self);
     }
     if (dk_orig_vdl) dk_orig_vdl(self, _cmd);
 }
@@ -1575,7 +1575,8 @@ static BOOL dk_install_camera_capture(void) {
 static void *dk_camera_controller(void) {
     __block void *found = NULL;
     if ([NSThread isMainThread]) {
-        if (dk_is_zzcamera(dk_zzcamera_weak)) return dk_zzcamera_weak;
+        id w = dk_zzcamera_ref;                    // 读弱引用，已释放则为 nil
+        if (w && dk_is_zzcamera((__bridge void *)w)) return (__bridge void *)w;
     } else {
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -2230,22 +2231,29 @@ static void doka_init(void) {
         gStep = 10;
         dk_log(@"初始化完成，等主线程");
 
-        // 本地构图引擎激活（task-4 逆向成果）：默认开启
-        if ([[NSUserDefaults standardUserDefaults] objectForKey:@"dk_local_engine"] == nil) {
-            [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"dk_local_engine"];
-        }
-        // local-runtime 推荐的现成调试键，可能直接输出管线日志
+        // 本地构图引擎：默认关闭，需在设置页手动开启（避免未验证代码影响启动）
+        // 用版本号强制重置，防止旧版写下的 YES 残留
         @try {
             NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
-            [u setBool:YES forKey:@"ai_compose_perf_probe_enabled"];
-            [u setBool:YES forKey:@"aiComposeDebugLabel"];
-            [u setBool:YES forKey:@"debug.aiComposeGeoLog"];
-            [u synchronize];
-            dk_log(@"已开启本地构图调试键");
+            NSInteger lv = [u integerForKey:@"dk_local_engine_ver"];
+            if (lv < 2) {
+                [u setBool:NO forKey:@"dk_local_engine"];
+                [u setInteger:2 forKey:@"dk_local_engine_ver"];
+                [u synchronize];
+                dk_log(@"本地引擎已强制重置为关闭（v2）");
+            }
         } @catch (__unused NSException *e) { }
-        dk_install_camera_capture();
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ dk_localTick(0); });
+        if (!safe) {
+            dk_install_camera_capture();
+            if ([[NSUserDefaults standardUserDefaults] boolForKey:@"dk_local_engine"]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ dk_localTick(0); });
+            } else {
+                dk_log(@"[LOCAL] 本地引擎未开启（设置页可开启）");
+            }
+        } else {
+            dk_log(@"[LOCAL] 安全模式：跳过本地引擎");
+        }
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ dk_pollUI(0); });
