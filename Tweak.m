@@ -1027,6 +1027,12 @@ static NSData *dk_readBody(NSURLRequest *req) {
         // 配额代理：转发到真服务器，拿到响应后改配额
         BOOL isV2 = [path containsString:@"/ai_camera/v2"];
         BOOL isVipDetail = [path containsString:@"/apple/vip-detail"];
+        // 实验：服务端 429 时，我们直接把状态改成 200 并返回自己的方案
+        if (isV2 && [[NSUserDefaults standardUserDefaults] boolForKey:@"dk_v2_fake200"]) {
+            dk_log(@"[V2] 本地伪造 200（跳过服务器）");
+            handleCompose(req, cb);
+            return;
+        }
         if ([[NSUserDefaults standardUserDefaults] boolForKey:@"dk_quota_proxy"]
             && (isV2 || isVipDetail)) {
             dk_log(@"[PROXY] 透传 %@ %@", req.HTTPMethod, req.URL.absoluteString);
@@ -1048,6 +1054,10 @@ static NSData *dk_readBody(NSURLRequest *req) {
                     NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
                     dk_log(@"[PROXY] 服务器 %ld 长度 %lu 头: %@",
                            (long)hr.statusCode, (unsigned long)d.length, hr.allHeaderFields);
+                    if (hr.statusCode == 429 && d.length) {
+                        dk_log(@"[PROXY] 429 响应体 >>> %@",
+                               [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]);
+                    }
                     NSMutableDictionary *h = [hr.allHeaderFields mutableCopy];
                     NSString *cap = [[NSUserDefaults standardUserDefaults] stringForKey:@"dk_quota_cap_str"];
                     if (!cap.length) cap = @"3";
@@ -2082,6 +2092,7 @@ static void dk_quotaTick(int n) {
         [self button:@"保存" action:@selector(save)],
         [self label:@"拦截增强：拦截 App 自己的构图请求并转发给你的模型。"
                    "关闭时 App 行为同原版（构图会报域名错误）。"], netRow,
+        [self button:@"伪造 200（429 时返回本地方案）" action:@selector(toggleFake200)],
         [self button:@"配额代理（开/关，透传真服务器改头）" action:@selector(toggleQuotaProxy)],
         [self button:@"配额自动重置（开/关）" action:@selector(toggleQuotaReset)],
         [self button:@"打印当前配额" action:@selector(dumpQuotaNow)],
@@ -2241,6 +2252,16 @@ static void dk_quotaTick(int n) {
     NSArray *n = @[@"A 裸对象", @"B 包 data", @"C 包 code+data", @"D 包 config"];
     dk_log(@"配置响应变体 → %ld", (long)v);
     self.status.text = [NSString stringWithFormat:@"配置变体：%@", n[v]];
+    self.status.textColor = [UIColor systemOrangeColor];
+}
+
+- (void)toggleFake200 {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    BOOL on = ![u boolForKey:@"dk_v2_fake200"];
+    [u setBool:on forKey:@"dk_v2_fake200"];
+    dk_log(@"伪造 200 → %@", on ? @"开" : @"关");
+    self.status.text = on ? @"已开：429 会被改写成 200 并返回本地方案"
+                          : @"已关";
     self.status.textColor = [UIColor systemOrangeColor];
 }
 
