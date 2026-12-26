@@ -1717,14 +1717,15 @@ static void dk_dumpQuota(const char *tag) {
     } @catch (NSException *ex) { dk_log(@"[Q] dump 异常 %@", ex.reason); }
 }
 
-// 把 JSON 里所有 "count" 字段顶到 cap
+static BOOL gBumped = NO;
+// 把 JSON 里所有 "count" 字段顶到 cap；gBumped 标记是否有改动
 static id dk_bumpCounts(id obj, NSInteger cap) {
     if ([obj isKindOfClass:[NSMutableDictionary class]] || [obj isKindOfClass:[NSDictionary class]]) {
         NSMutableDictionary *m = [obj mutableCopy];
         for (NSString *k in [m allKeys]) {
             id v = m[k];
             if ([k isEqualToString:@"count"] || [k isEqualToString:@"settledCount"]) {
-                if ([v isKindOfClass:[NSNumber class]] && [v integerValue] < cap) m[k] = @(cap);
+                if ([v isKindOfClass:[NSNumber class]] && [v integerValue] < cap) { m[k] = @(cap); gBumped = YES; }
             } else {
                 m[k] = dk_bumpCounts(v, cap);
             }
@@ -1769,14 +1770,26 @@ static void dk_resetQuota(void) {
                 parsed = b;
             }
             if ([parsed isKindOfClass:[NSDictionary class]]) {
+                // 首次见到就打印真实结构（决定我们能不能改对）
+                static BOOL dumped = NO;
+                if (!dumped) {
+                    dumped = YES;
+                    NSString *js = [[NSString alloc] initWithData:
+                                    [NSJSONSerialization dataWithJSONObject:parsed options:0 error:nil]
+                                                         encoding:NSUTF8StringEncoding] ?: @"";
+                    if (js.length > 900) js = [js substringToIndex:900];
+                    dk_log(@"[Q] balances 真实结构 >>> %@", js);
+                }
+                gBumped = NO;
                 id bumped = dk_bumpCounts(parsed, cap);
-                NSData *out = [NSJSONSerialization dataWithJSONObject:bumped options:0 error:nil];
-                if (out) {
-                    if (wasData) [u setObject:out forKey:kQBal];
-                    else          [u setObject:[[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding] forKey:kQBal];
-                    changed = YES;
-                    dk_log(@"[Q] balances 已重置到 %ld（%@）", (long)cap,
-                           wasData ? @"Data" : ([b isKindOfClass:[NSString class]] ? @"String" : @"Dict"));
+                if (gBumped) {
+                    NSData *out = [NSJSONSerialization dataWithJSONObject:bumped options:0 error:nil];
+                    if (out) {
+                        if (wasData) [u setObject:out forKey:kQBal];
+                        else          [u setObject:[[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding] forKey:kQBal];
+                        changed = YES;
+                        dk_log(@"[Q] balances 已重置到 %ld", (long)cap);
+                    }
                 }
             } else {
                 dk_log(@"[Q] balances 无法解析（%@），跳过", NSStringFromClass([b class]));
@@ -1790,7 +1803,7 @@ static void dk_resetQuota(void) {
             dk_log(@"[Q] exhaustedRecords 已删除");
         }
 
-        if (changed) { [u synchronize]; dk_log(@"[Q] 本轮已重置"); }
+        if (changed) { [u synchronize]; dk_log(@"[Q] 已写回"); }
     } @catch (NSException *ex) { dk_log(@"[Q] 重置异常 %@", ex.reason); }
 }
 
