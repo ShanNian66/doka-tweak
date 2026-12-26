@@ -1683,6 +1683,122 @@ static void dk_localTick(int n) {
                    dispatch_get_main_queue(), ^{ dk_localTick(n + 1); });
 }
 
+
+// ================= 配额自动重置（真机实验用） =================
+// 三个键：VipManager.freeAIComposeCount / freeAIComposeBalances.v3 / freeAIComposeExhaustedRecords.v2
+static NSString *const kQCount = @"VipManager.freeAIComposeCount";
+static NSString *const kQBal   = @"VipManager.freeAIComposeBalances.v3";
+static NSString *const kQExh   = @"VipManager.freeAIComposeExhaustedRecords.v2";
+
+static void dk_dumpQuota(const char *tag) {
+    @try {
+        NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+        id c = [u objectForKey:kQCount];
+        id b = [u objectForKey:kQBal];
+        id e = [u objectForKey:kQExh];
+        dk_log(@"[Q] %s count=%@(%@) bal=%@(%@) exh=%@(%@)", tag,
+               c ?: @"nil", c ? NSStringFromClass([c class]) : @"-",
+               b ? @"…" : @"nil", b ? NSStringFromClass([b class]) : @"-",
+               e ? @"…" : @"nil", e ? NSStringFromClass([e class]) : @"-");
+        if (b) {
+            NSString *bs = [b isKindOfClass:[NSString class]] ? b
+                         : ([[NSString alloc] initWithData:b encoding:NSUTF8StringEncoding] ?: [b description]);
+            if (bs.length > 500) bs = [bs substringToIndex:500];
+            dk_log(@"[Q] %s bal内容 >>> %@", tag, bs);
+        }
+        if (e) {
+            NSString *es = [e isKindOfClass:[NSString class]] ? e
+                         : ([[NSString alloc] initWithData:e encoding:NSUTF8StringEncoding] ?: [e description]);
+            if (es.length > 300) es = [es substringToIndex:300];
+            dk_log(@"[Q] %s exh内容 >>> %@", tag, es);
+        }
+    } @catch (NSException *ex) { dk_log(@"[Q] dump 异常 %@", ex.reason); }
+}
+
+// 把 JSON 里所有 "count" 字段顶到 cap
+static id dk_bumpCounts(id obj, NSInteger cap) {
+    if ([obj isKindOfClass:[NSMutableDictionary class]] || [obj isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *m = [obj mutableCopy];
+        for (NSString *k in [m allKeys]) {
+            id v = m[k];
+            if ([k isEqualToString:@"count"] || [k isEqualToString:@"settledCount"]) {
+                if ([v isKindOfClass:[NSNumber class]] && [v integerValue] < cap) m[k] = @(cap);
+            } else {
+                m[k] = dk_bumpCounts(v, cap);
+            }
+        }
+        return m;
+    }
+    if ([obj isKindOfClass:[NSArray class]]) {
+        NSMutableArray *a = [NSMutableArray array];
+        for (id v in obj) [a addObject:dk_bumpCounts(v, cap)];
+        return a;
+    }
+    return obj;
+}
+
+static void dk_resetQuota(void) {
+    @try {
+        NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+        NSInteger cap = [[u objectForKey:@"dk_quota_cap"] integerValue];
+        if (cap <= 0) cap = 3;          // 默认：免费次数上限（真机实测用）
+
+        BOOL changed = NO;
+
+        // 1) 计数键：整数就直接顶到 cap
+        id c = [u objectForKey:kQCount];
+        if ([c isKindOfClass:[NSNumber class]] && [c integerValue] < cap) {
+            dk_log(@"[Q] count %ld -> %ld", (long)[c integerValue], (long)cap);
+            [u setObject:@(cap) forKey:kQCount];
+            changed = YES;
+        }
+
+        // 2) 账本：JSON 字符串 / JSON Data / NSDictionary 三种都试
+        id b = [u objectForKey:kQBal];
+        if (b) {
+            id parsed = nil; BOOL wasData = NO;
+            if ([b isKindOfClass:[NSString class]]) {
+                NSData *d = [b dataUsingEncoding:NSUTF8StringEncoding];
+                parsed = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+            } else if ([b isKindOfClass:[NSData class]]) {
+                wasData = YES;
+                parsed = [NSJSONSerialization JSONObjectWithData:b options:0 error:nil];
+            } else if ([b isKindOfClass:[NSDictionary class]]) {
+                parsed = b;
+            }
+            if ([parsed isKindOfClass:[NSDictionary class]]) {
+                id bumped = dk_bumpCounts(parsed, cap);
+                NSData *out = [NSJSONSerialization dataWithJSONObject:bumped options:0 error:nil];
+                if (out) {
+                    if (wasData) [u setObject:out forKey:kQBal];
+                    else          [u setObject:[[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding] forKey:kQBal];
+                    changed = YES;
+                    dk_log(@"[Q] balances 已重置到 %ld（%@）", (long)cap,
+                           wasData ? @"Data" : ([b isKindOfClass:[NSString class]] ? @"String" : @"Dict"));
+                }
+            } else {
+                dk_log(@"[Q] balances 无法解析（%@），跳过", NSStringFromClass([b class]));
+            }
+        }
+
+        // 3) 耗尽记录：直接删
+        if ([u objectForKey:kQExh]) {
+            [u removeObjectForKey:kQExh];
+            changed = YES;
+            dk_log(@"[Q] exhaustedRecords 已删除");
+        }
+
+        if (changed) { [u synchronize]; dk_log(@"[Q] 本轮已重置"); }
+    } @catch (NSException *ex) { dk_log(@"[Q] 重置异常 %@", ex.reason); }
+}
+
+static void dk_quotaTick(int n) {
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"dk_quota_reset"]) return;
+    dk_resetQuota();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ dk_quotaTick(n + 1); });
+}
+
 // ================= 日志查看器（文字可选可复制） =================
 @interface DokaLogVC : UIViewController
 @property (nonatomic, strong) UITextView *tv;
@@ -1873,6 +1989,8 @@ static void dk_localTick(int n) {
         [self button:@"保存" action:@selector(save)],
         [self label:@"拦截增强：拦截 App 自己的构图请求并转发给你的模型。"
                    "关闭时 App 行为同原版（构图会报域名错误）。"], netRow,
+        [self button:@"配额自动重置（开/关）" action:@selector(toggleQuotaReset)],
+        [self button:@"打印当前配额" action:@selector(dumpQuotaNow)],
         [self button:@"v2 响应模式（426 / 空 {}）" action:@selector(cycleV2Mode)],
         [self button:@"强制本地构图引擎（开/关）" action:@selector(toggleLocalEngine)],
         [self button:@"切换响应变体" action:@selector(cycleVariant)],
@@ -2030,6 +2148,22 @@ static void dk_localTick(int n) {
     dk_log(@"配置响应变体 → %ld", (long)v);
     self.status.text = [NSString stringWithFormat:@"配置变体：%@", n[v]];
     self.status.textColor = [UIColor systemOrangeColor];
+}
+
+- (void)toggleQuotaReset {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    BOOL on = ![u boolForKey:@"dk_quota_reset"];
+    [u setBool:on forKey:@"dk_quota_reset"];
+    dk_log(@"配额自动重置 → %@", on ? @"开" : @"关");
+    if (on) { dk_dumpQuota("开启时"); dispatch_async(dispatch_get_main_queue(), ^{ dk_quotaTick(0); }); }
+    self.status.text = on ? @"配额重置已开（每秒检查一次）" : @"配额重置已关";
+    self.status.textColor = [UIColor systemOrangeColor];
+}
+
+- (void)dumpQuotaNow {
+    dk_dumpQuota("手动");
+    self.status.text = @"配额已打印到日志";
+    self.status.textColor = [UIColor systemGreenColor];
 }
 
 - (void)cycleV2Mode {
@@ -2273,6 +2407,20 @@ static void doka_init(void) {
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ dk_pollUI(0); });
+        @try {
+            NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+            if ([u objectForKey:@"dk_quota_reset"] == nil) {
+                [u setBool:YES forKey:@"dk_quota_reset"];   // 首次默认开启（真机实验）
+                [u synchronize];
+            }
+        } @catch (__unused NSException *e) { }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if ([[NSUserDefaults standardUserDefaults] boolForKey:@"dk_quota_reset"]) {
+                dk_dumpQuota("启动");
+                dk_quotaTick(0);
+            }
+        });
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
