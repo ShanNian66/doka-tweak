@@ -258,7 +258,7 @@ static BOOL isMine(NSURLRequest *r) {
     // 配额代理模式：只拦 /ai_camera/v2，转发真服务器后改响应头
     if ([u boolForKey:@"dk_quota_proxy"]) {
         NSString *p = r.URL.path ?: @"";
-        return [p containsString:@"/ai_camera/v2"];
+        return [p containsString:@"/ai_camera/v2"] || [p containsString:@"/apple/vip-detail"];
     }
     // 拦截增强未开启时完全不拦（原版包必须打到真服务器）
     if (![u boolForKey:@"dk_net_hook"]) return NO;
@@ -1024,9 +1024,11 @@ static NSData *dk_readBody(NSURLRequest *req) {
             } @catch (__unused NSException *ex) { }
         };
 
-        // 配额代理：转发到真服务器，拿到响应后改配额头
+        // 配额代理：转发到真服务器，拿到响应后改配额
+        BOOL isV2 = [path containsString:@"/ai_camera/v2"];
+        BOOL isVipDetail = [path containsString:@"/apple/vip-detail"];
         if ([[NSUserDefaults standardUserDefaults] boolForKey:@"dk_quota_proxy"]
-            && [path containsString:@"/ai_camera/v2"]) {
+            && (isV2 || isVipDetail)) {
             dk_log(@"[PROXY] 透传 %@ %@", req.HTTPMethod, req.URL.absoluteString);
             NSMutableURLRequest *fwd = [req mutableCopy];
             NSData *body = dk_readBody(req);
@@ -1056,10 +1058,36 @@ static NSData *dk_readBody(NSURLRequest *req) {
                         h[@"X-Doka-Free-Compose-Reset-At"] =
                             [NSString stringWithFormat:@"%.0f", [[NSDate date] timeIntervalSince1970] + 86400];
                     }
+                    NSData *outData = d;
+                    if (isVipDetail && d.length) {
+                        @try {
+                            id jo = [NSJSONSerialization JSONObjectWithData:d options:NSJSONReadingMutableContainers error:nil];
+                            if ([jo isKindOfClass:[NSMutableDictionary class]]) {
+                                NSMutableDictionary *m = jo;
+                                NSMutableDictionary *target = m;
+                                if ([m[@"data"] isKindOfClass:[NSMutableDictionary class]]) target = m[@"data"];
+                                NSArray *bumpKeys = @[@"remaining_compose_count", @"ai_compose_remaining_count",
+                                                      @"remaining_count", @"remaining_filter_count",
+                                                      @"ai_filter_remaining_count", @"daily_compose_limit",
+                                                      @"daily_filter_limit"];
+                                for (NSString *k in bumpKeys) {
+                                    if (target[k]) target[k] = @9999;
+                                    else if (m[k]) m[k] = @9999;
+                                }
+                                for (NSString *k in @[@"usage_snapshot_valid", @"compose_snapshot_settled",
+                                                      @"membership_status_known"]) {
+                                    if (target[k]) target[k] = @YES; else if (m[k]) m[k] = @YES;
+                                }
+                                NSData *nd = [NSJSONSerialization dataWithJSONObject:m options:0 error:nil];
+                                if (nd) { outData = nd; h[@"Content-Length"] = [NSString stringWithFormat:@"%lu", (unsigned long)nd.length]; }
+                                dk_log(@"[PROXY] vip-detail 已改写配额字段");
+                            }
+                        } @catch (NSException *ex) { dk_log(@"[PROXY] vip-detail 改写异常 %@", ex.reason); }
+                    }
                     NSHTTPURLResponse *mod = [[NSHTTPURLResponse alloc] initWithURL:hr.URL
                         statusCode:hr.statusCode HTTPVersion:@"HTTP/1.1" headerFields:h];
                     dk_log(@"[PROXY] 已改写 remaining=%@", cap);
-                    cb(d, mod, nil);
+                    cb(outData, mod, nil);
                 } @catch (NSException *ex) { dk_log(@"[PROXY] 异常 %@", ex.reason); }
             }];
             [task resume];
