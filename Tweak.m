@@ -252,8 +252,16 @@ static void dk_log(NSString *fmt, ...) {
 
 // ================= 常量 =================
 static BOOL isMine(NSURLRequest *r) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    // 防递归：透传请求带标记，直接放行
+    if ([NSURLProtocol propertyForKey:@"dk_passthrough" inRequest:r]) return NO;
+    // 配额代理模式：只拦 /ai_camera/v2，转发真服务器后改响应头
+    if ([u boolForKey:@"dk_quota_proxy"]) {
+        NSString *p = r.URL.path ?: @"";
+        return [p containsString:@"/ai_camera/v2"];
+    }
     // 拦截增强未开启时完全不拦（原版包必须打到真服务器）
-    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"dk_net_hook"]) return NO;
+    if (![u boolForKey:@"dk_net_hook"]) return NO;
     NSString *h = r.URL.host ?: @"";
     return [h containsString:@"dokacdn"] || [h containsString:@"yindoka"];
 }
@@ -1015,6 +1023,48 @@ static NSData *dk_readBody(NSURLRequest *req) {
                 [c URLProtocolDidFinishLoading:weakSelf];
             } @catch (__unused NSException *ex) { }
         };
+
+        // 配额代理：转发到真服务器，拿到响应后改配额头
+        if ([[NSUserDefaults standardUserDefaults] boolForKey:@"dk_quota_proxy"]
+            && [path containsString:@"/ai_camera/v2"]) {
+            dk_log(@"[PROXY] 透传 %@ %@", req.HTTPMethod, req.URL.absoluteString);
+            NSMutableURLRequest *fwd = [req mutableCopy];
+            NSData *body = dk_readBody(req);
+            if (body.length) [fwd setHTTPBody:body];
+            fwd.HTTPBodyStream = nil;
+            fwd.timeoutInterval = 120;
+            [NSURLProtocol setProperty:@YES forKey:@"dk_passthrough" inRequest:fwd];
+            NSURLSessionDataTask *task =
+                [[NSURLSession sharedSession] dataTaskWithRequest:fwd
+                    completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
+                @try {
+                    if (e || !resp) {
+                        dk_log(@"[PROXY] 转发失败 %@", e.localizedDescription);
+                        cb(nil, resp, e ?: [NSError errorWithDomain:@"dk" code:-1 userInfo:nil]);
+                        return;
+                    }
+                    NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+                    dk_log(@"[PROXY] 服务器 %ld 长度 %lu 头: %@",
+                           (long)hr.statusCode, (unsigned long)d.length, hr.allHeaderFields);
+                    NSMutableDictionary *h = [hr.allHeaderFields mutableCopy];
+                    NSString *cap = [[NSUserDefaults standardUserDefaults] stringForKey:@"dk_quota_cap_str"];
+                    if (!cap.length) cap = @"3";
+                    // 把剩余次数改成 cap
+                    h[@"X-Doka-Free-Compose-Remaining"] = cap;
+                    if (!h[@"X-Doka-Free-Compose-Ledger"]) h[@"X-Doka-Free-Compose-Ledger"] = @"local";
+                    if (!h[@"X-Doka-Free-Compose-Reset-At"]) {
+                        h[@"X-Doka-Free-Compose-Reset-At"] =
+                            [NSString stringWithFormat:@"%.0f", [[NSDate date] timeIntervalSince1970] + 86400];
+                    }
+                    NSHTTPURLResponse *mod = [[NSHTTPURLResponse alloc] initWithURL:hr.URL
+                        statusCode:hr.statusCode HTTPVersion:@"HTTP/1.1" headerFields:h];
+                    dk_log(@"[PROXY] 已改写 remaining=%@", cap);
+                    cb(d, mod, nil);
+                } @catch (NSException *ex) { dk_log(@"[PROXY] 异常 %@", ex.reason); }
+            }];
+            [task resume];
+            return;
+        }
 
         if ([path containsString:@"failure-reports"] || [path containsString:@"paywall-events"]) {
             NSData *b = dk_readBody(req);
@@ -2004,6 +2054,7 @@ static void dk_quotaTick(int n) {
         [self button:@"保存" action:@selector(save)],
         [self label:@"拦截增强：拦截 App 自己的构图请求并转发给你的模型。"
                    "关闭时 App 行为同原版（构图会报域名错误）。"], netRow,
+        [self button:@"配额代理（开/关，透传真服务器改头）" action:@selector(toggleQuotaProxy)],
         [self button:@"配额自动重置（开/关）" action:@selector(toggleQuotaReset)],
         [self button:@"打印当前配额" action:@selector(dumpQuotaNow)],
         [self button:@"v2 响应模式（426 / 空 {}）" action:@selector(cycleV2Mode)],
@@ -2162,6 +2213,17 @@ static void dk_quotaTick(int n) {
     NSArray *n = @[@"A 裸对象", @"B 包 data", @"C 包 code+data", @"D 包 config"];
     dk_log(@"配置响应变体 → %ld", (long)v);
     self.status.text = [NSString stringWithFormat:@"配置变体：%@", n[v]];
+    self.status.textColor = [UIColor systemOrangeColor];
+}
+
+- (void)toggleQuotaProxy {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    BOOL on = ![u boolForKey:@"dk_quota_proxy"];
+    [u setBool:on forKey:@"dk_quota_proxy"];
+    if (on && ![u objectForKey:@"dk_quota_cap_str"]) [u setObject:@"3" forKey:@"dk_quota_cap_str"];
+    dk_log(@"配额代理 → %@", on ? @"开" : @"关");
+    self.status.text = on ? @"配额代理已开：彻底划掉 App 再打开"
+                          : @"配额代理已关";
     self.status.textColor = [UIColor systemOrangeColor];
 }
 
