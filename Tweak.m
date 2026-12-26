@@ -252,6 +252,8 @@ static void dk_log(NSString *fmt, ...) {
 
 // ================= 常量 =================
 static BOOL isMine(NSURLRequest *r) {
+    // 拦截增强未开启时完全不拦（原版包必须打到真服务器）
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"dk_net_hook"]) return NO;
     NSString *h = r.URL.host ?: @"";
     return [h containsString:@"dokacdn"] || [h containsString:@"yindoka"];
 }
