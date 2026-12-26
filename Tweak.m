@@ -2475,12 +2475,15 @@ static void doka_init(void) {
 
         dk_applyEngineMode();
 
+        BOOL proxyOn = [[NSUserDefaults standardUserDefaults] boolForKey:@"dk_quota_proxy"];
         if (safe) {
             dk_log(@"安全模式：跳过拦截增强 hook");
-        } else if (netHookEnabled()) {
+        } else if (netHookEnabled() || proxyOn) {
+            dk_log(@"安装会话 hook（netHook=%d proxy=%d）",
+                   netHookEnabled() ? 1 : 0, proxyOn ? 1 : 0);
             dk_installNetHooks();
         } else {
-            dk_log(@"拦截增强未开启（默认）。在设置页打开后重启生效");
+            dk_log(@"拦截增强/配额代理均未开启。在设置页打开后重启生效");
         }
 
         gStep = 10;
